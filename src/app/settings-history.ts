@@ -25,8 +25,9 @@ function fieldChanges(id: string, fields: readonly FieldSpec[], a: Record<string
     if (field.type === 'rows') {
       const rowKey = field.columns[0]!.key
       const rows = (value: unknown) => new Map((Array.isArray(value) ? value as Record<string, unknown>[] : []).map(row => [String(row[rowKey]), row]))
-      // Prefer the second column (human-readable label) over the row key when naming changed rows.
-      const label = (row: Record<string, unknown> | undefined, item: string) => String((field.columns[1] && row?.[field.columns[1].key]) || item)
+      // Prefer a second text column (human-readable label) over the row key when naming changed rows; select columns (such as listen) are not row labels.
+      const labelColumn = field.columns[1]?.type === 'text' ? field.columns[1].key : undefined
+      const label = (row: Record<string, unknown> | undefined, item: string) => String((labelColumn && row?.[labelColumn]) || item)
       const old = rows(from), next = rows(to)
       const added = [...next.keys()].filter(item => !old.has(item)).map(item => label(next.get(item), item)), removed = [...old.keys()].filter(item => !next.has(item)).map(item => label(old.get(item), item))
       const changed = [...next.keys()].filter(item => old.has(item) && !same(old.get(item), next.get(item))).map(item => label(next.get(item), item))

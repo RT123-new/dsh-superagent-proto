@@ -4,7 +4,7 @@ import { key, type Thread } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { GithubAccountsSchema } from '../deployment.ts'
 import { classifyError, retryDecision, serverNotBeforeOf } from '../app/retry-policy.ts'
-import { CliError, validItems, type Commands, type Tally } from '../infra/commands.ts'
+import { CliError, splitResponseHeaders, validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { ciCounts, ciFact, ciFailures, ciSummary, githubThreadContext, pullChecks } from './github-read.ts'
 import { branchCiTrigger, ciTrigger, commentTrigger, CommentSchema, githubAddress, issueTrigger, IssueSchema, pullTrigger, SOURCE }
   from './github-trigger.ts'
@@ -177,11 +177,25 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   let embargo = floor
   let unsaved = false
   let wasOn = true
+  const waitWhileEnabled = async (ms: number): Promise<void> => {
+    let left = Number.isFinite(ms) && ms > 0 ? ms : 0
+    while (!signal.aborted && ctx.config<GithubConfig>(SOURCE) && left > 0) {
+      const step = Math.min(left, 5_000)
+      left -= step
+      await pause(step, signal)
+    }
+  }
   while (!signal.aborted) {
     const config = ctx.config<GithubConfig>(SOURCE)
     if (config && !wasOn) rearmParked(ctx)
     wasOn = !!config
-    if (config && embargo > Date.now()) {
+    if (!config) {
+      ctx.report('github', health('paused', 'sourceOff'))
+      failures = 0; lastError = undefined
+      await pause(5_000, signal)
+      continue
+    }
+    if (embargo > Date.now()) {
       // An embargo that could not be saved stays an error for as long as it is held in memory only; each slice retries the write.
       if (unsaved) {
         try { ctx.state.set(KV.github.notBefore, String(Math.min(Math.floor(floor), 8.64e15))); unsaved = false } catch { /* still unsaved */ }
@@ -190,12 +204,11 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
       ctx.report('github', unsaved
         ? { state: 'error', detail: `The server's not-before (${until}) could not be saved, so a restart would forget it; nothing is read until then`, at: new Date().toISOString() }
         : { state: 'paused', detail: `Waiting for the server's not-before (${until}); nothing is read until then`, at: new Date().toISOString() })
-      await pause(Math.min(embargo - Date.now(), 60_000), signal)
+      await waitWhileEnabled(Math.min(embargo - Date.now(), 60_000))
       continue
     }
     try {
-      if (config) { interval = await pollRound(ctx, signal); embargo = 0; floor = 0; unsaved = false; clearEmbargo(ctx) }
-      else ctx.report('github', health('paused', 'sourceOff'))
+      interval = await pollRound(ctx, signal); embargo = 0; floor = 0; unsaved = false; clearEmbargo(ctx)
       failures = 0; lastError = undefined
     } catch (error) {
       failures += 1; lastError = error
@@ -205,15 +218,15 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
       if (typed) {
         try { ctx.state.set(KV.github.notBefore, String(Math.min(Math.floor(notBefore), 8.64e15))) } catch { unsaved = true }
       }
-      const failed = pollFailure(failures, config?.failuresBeforeError ?? 1, error)
+      const failed = pollFailure(failures, config.failuresBeforeError ?? 1, error)
       if (!signal.aborted && failed) ctx.report('github', failed)
       // The embargo is still honoured in this process; only its survival across a restart is lost. The error text is never copied into health.
       if (unsaved && !signal.aborted) ctx.report('github', { state: 'error', detail: "The server's not-before could not be saved, so a restart would forget it", at: new Date().toISOString() })
     }
     const waitMs = pollPauseSeconds(Math.max(interval, ctx.config<GithubConfig>(SOURCE)?.pollSeconds ?? 60), failures, lastError) * 1000
     // With a typed server floor the loop above holds and waits in slices, so settings changes, retries of the save and stopping stay responsive.
-    if (config && floor > Date.now()) { embargo = Math.max(embargo, floor, Math.min(Date.now() + waitMs, 8.64e15)); continue }
-    await pause(waitMs, signal)
+    if (floor > Date.now()) { embargo = Math.max(embargo, floor, Math.min(Date.now() + waitMs, 8.64e15)); continue }
+    await waitWhileEnabled(waitMs)
   }
 }
 interface Round {
@@ -252,9 +265,21 @@ function failed(ctx: SourceContext, round: Round, number: number, error: unknown
   }
 }
 function included(raw: string): { headers: string; body: string } {
-  const split = raw.search(/\r?\n\r?\n/)
-  if (split < 0) throw new Error('GitHub returned no HTTP headers')
-  return { headers: raw.slice(0, split), body: raw.slice(split).trim() }
+  const { status, headers, body } = splitResponseHeaders(raw)
+  if (status === undefined) {
+    const failure = new CliError('GitHub returned no HTTP headers')
+    failure.unreadable = true
+    throw failure
+  }
+  return { headers, body: body.trim() }
+}
+function parseJson(body: string): unknown {
+  try { return JSON.parse(body) }
+  catch {
+    const failure = new CliError('GitHub returned output that is not valid JSON')
+    failure.unreadable = true
+    throw failure
+  }
 }
 const ListedSchema = CommentSchema.extend({ issue_url: z.string().nullish(), pull_request_url: z.string().nullish() })
 /** Repository-wide event streams; GitHub's `/issues` endpoint includes PRs, and `/issues/comments` covers issue and PR conversation comments (excluding inline review comments). */
@@ -317,7 +342,7 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
   }
   const { headers, body } = included(raw)
   // Read every page before staging anything: a failed later page ingests nothing and leaves the cursor where it was.
-  const first = validItems(ListedSchema, z.array(z.unknown()).parse(JSON.parse(body)), round.tally)
+  const first = validItems(ListedSchema, z.array(z.unknown()).parse(parseJson(body)), round.tally)
   const rest = /rel="next"/.test(headers)
     ? await ctx.commands.withSignal(round.signal).pages(ListedSchema, `${listed}&page=2`, round.tally)
     : []
@@ -400,10 +425,20 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
     ? { value: { count: 0, interval: Math.max(60, config?.pollSeconds ?? 60), reconciled: 0 } }
     : await pollNotifications(ctx, round).then(value => ({ value }), (error: unknown) => ({ error }))
   if ('error' in notified && mustPause(notified.error)) throw notified.error
+  let laneParked = skipped
+  if (!('error' in notified) && !skipped && lane !== undefined) {
+    // Only a real probe that ran and succeeded clears the lane; clear immediately so downstream embargoes do not re-park it.
+    ctx.state.set(KV.github.notificationsLane, undefined)
+    laneParked = false
+  }
+  if (skipped) {
+    for (const [number, retry] of Object.entries(ctx.state.get(KV.github.retries) ?? {})) {
+      if (retry.parked) round.read.add(Number(number))
+    }
+  }
   await pollRepository(ctx, round)
   await pollTicketPulls(ctx, signal, round)
-  await pollThreads(ctx, signal, round)
-  let laneParked = skipped
+  await pollThreads(ctx, signal, round, 4)
   let result: { count: number; interval: number; reconciled: number }
   if ('error' in notified) {
     if (!notificationsUnsupported(notified.error)) throw notified.error
@@ -412,11 +447,6 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
     laneParked = true
     result = { count: 0, interval: Math.max(60, config?.pollSeconds ?? 60), reconciled: 0 }
   } else {
-    // Only a real probe that ran and succeeded clears the lane; the skipped-round value must not.
-    if (!skipped && lane !== undefined) {
-      ctx.state.set(KV.github.notificationsLane, undefined)
-      laneParked = false
-    }
     result = notified.value
   }
   const { count, interval, reconciled } = result
@@ -446,11 +476,8 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
 /** Fetches the first notifications page with `--include`, then follows Link rel="next" pages from page 2 so the first page is never re-requested. */
 async function fetchNotifications(commands: Commands, path: string, tally: Tally): Promise<{ headers: string; notifications: z.infer<typeof NotificationSchema>[] }> {
   const raw = await commands.api(path, '--include')
-  const split = raw.search(/\r?\n\r?\n/)
-  if (split < 0) throw new Error('GitHub returned no HTTP headers')
-  const headers = raw.slice(0, split)
-  const body = raw.slice(split).trim()
-  const first = validItems(NotificationSchema, z.array(z.unknown()).parse(JSON.parse(body)), tally)
+  const { headers, body } = included(raw)
+  const first = validItems(NotificationSchema, z.array(z.unknown()).parse(parseJson(body)), tally)
   const rest = /rel="next"/.test(headers) ? await commands.pages(NotificationSchema, `${path}&page=2`, tally) : []
   return { headers, notifications: [...first, ...rest] }
 }
@@ -511,8 +538,8 @@ async function pollNotifications(ctx: SourceContext, round: Round): Promise<{ co
   }
   for (const [number, item] of items) {
     if (stopped(ctx, round)) return { count: notifications.length, interval, reconciled }
-    if (item.parked) { round.parked.push(number); retries[number] = item; continue }
     round.read.add(number)
+    if (item.parked) { round.parked.push(number); retries[number] = item; continue }
     try {
       await readNotified(ctx, round, number, item)
       delete retries[number]
@@ -584,10 +611,19 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
   const commands = ctx.commands.withSignal(round.signal)
   const { login } = ctx.deployment.github
   const kinds = ref.isPr ? ['conversation', 'inline', 'review'] as const : ['conversation'] as const
-  for (const kind of kinds) {
+  const pathFor = (kind: typeof kinds[number]) => {
     const suffix = `&since=${encodeURIComponent(since)}`
-    const path = kind === 'conversation' ? `issues/${ref.number}/comments?per_page=100${suffix}` : kind === 'inline' ? `pulls/${ref.number}/comments?per_page=100${suffix}` : `pulls/${ref.number}/reviews?per_page=100`
-    const comments = await commands.pages(CommentSchema, path, round.tally)
+    return kind === 'conversation' ? `issues/${ref.number}/comments?per_page=100${suffix}`
+      : kind === 'inline' ? `pulls/${ref.number}/comments?per_page=100${suffix}`
+      : `pulls/${ref.number}/reviews?per_page=100`
+  }
+  const settled = await Promise.allSettled(kinds.map(kind => commands.pages(CommentSchema, pathFor(kind), round.tally)))
+  if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
+  const rejected = settled.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason)
+  if (rejected.length) throw rejected.find(mustPause) ?? rejected[0]
+  for (let index = 0; index < kinds.length; index++) {
+    const kind = kinds[index]!
+    const comments = (settled[index] as PromiseFulfilledResult<GithubComment[]>).value
     for (const comment of comments) {
       // Stopping mid-read throws so the thread's cursor stays where it was.
       if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
@@ -602,17 +638,33 @@ async function intakeComments(ctx: SourceContext, ref: PullRef, since: string, r
 }
 export async function pollTicketPulls(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal)): Promise<void> {
   const numbers = [...new Set(ctx.tickets.open().flatMap(ticket => pullsOf(ticket, true)))]
-  for (const number of numbers) {
-    if (stopped(ctx, round)) return
+  if (!numbers.length) return
+  let pausedError: unknown
+  let hasPaused = false
+  const pollOne = async (number: number) => {
     try {
       const pr = await pull(ctx, round, number)
       if (pr.state !== 'closed' && !pr.merged) await pollChecks(ctx, round, number, pr)
     } catch (error) {
       if (stopped(ctx, round)) return
       failed(ctx, round, number, error)
-      if (mustPause(error)) throw error
+      if (mustPause(error) && !hasPaused) { pausedError = error; hasPaused = true }
     }
   }
+  await pollOne(numbers[0]!)
+  if (hasPaused) throw pausedError
+  if (stopped(ctx, round) || numbers.length <= 1) return
+  let next = 1
+  const workerCount = Math.min(4, numbers.length - 1)
+  const run = async () => {
+    while (!stopped(ctx, round) && !hasPaused) {
+      const number = numbers[next++]
+      if (number === undefined) return
+      await pollOne(number)
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, run))
+  if (hasPaused) throw pausedError
 }
 /** Polls a PR's CI checks; only changes after the first baseline observation become Triggers. */
 async function pollChecks(ctx: SourceContext, round: Round, number: number, pr: Pull): Promise<void> {
@@ -630,7 +682,7 @@ function nameThread(ctx: SourceContext, number: number, title: string): void {
   ctx.threads.describe(`github:${number}`, { label: `#${number} ${title}`, facts: { number: { value: `#${number}` } } })
 }
 /** Polls subscribed Issue and PR Threads not already read in this round; a deleted (410) Issue is still polled within the horizon (costing one read) and does not fail the round. */
-export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal)): Promise<void> {
+export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, round = newRound(signal), concurrency = 1): Promise<void> {
   await pollEach(ctx, SOURCE, () => stopped(ctx, round), async thread => {
     try { await pollThread(ctx, round, thread) }
     catch (error) {
@@ -638,7 +690,7 @@ export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, roun
       if (deleted(error)) round.dropped.push(Number(thread.ref.id)); else round.failures.push(`${thread.key}: ${String(error)}`)
       throw error
     }
-  }, thread => round.read.has(Number(thread.ref.id)), mustPause)
+  }, thread => round.read.has(Number(thread.ref.id)), mustPause, concurrency)
 }
 async function pollThread(ctx: SourceContext, round: Round, thread: Thread): Promise<void> {
   // The default branch's CI Thread has no Issue or PR to read; its CI arrives as Triggers.

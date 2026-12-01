@@ -36,8 +36,13 @@ export function basisFacts(basis: MandateBasis, rule: Snapshot['rule']): { facts
 export function ticketList(host: ViewHost, stage: 'open' | TicketStage['stage'], offset: number, limit: number) {
   const view = snapshot(host)
   const { store } = view
+  if (stage === 'ended') {
+    const rows = store.read.endedTicketsPage(offset, limit)
+    return { items: rows.items.map(ticket => ticketRow(view, ticket)), total: rows.total,
+      next_offset: offset + limit < rows.total ? offset + limit : null }
+  }
   const shown = (ticket: Ticket) => stage === 'open' ? liveTicket(ticket) : ticketStage(ticket).stage === stage
-  const tickets = (stage === 'ended' ? store.tickets.list() : store.tickets.open()).filter(shown).sort(newestFirst)
+  const tickets = store.tickets.open().filter(shown).sort(newestFirst)
   const result = page(tickets, offset, limit)
   return { ...result, items: result.items.map(ticket => ticketRow(view, ticket)) }
 }

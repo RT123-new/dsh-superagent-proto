@@ -1,5 +1,5 @@
 /** Real App/stylesheet preview. All API state below is disposable fixture state. */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from '@preview/app'
 import { en, zh } from '@preview/locales'
@@ -7,7 +7,26 @@ import fixtures from './fixtures.json'
 import './preview.css'
 
 const initial = structuredClone(fixtures) as Record<string, any>
-if (new URLSearchParams(location.search).get('reset') === '1') sessionStorage.removeItem('dsh-superagent/route')
+const startupParams = new URLSearchParams(location.search)
+if (startupParams.get('reset') === '1') sessionStorage.removeItem('dsh-superagent/route')
+function parsePreviewRoute(raw: string): Record<string, unknown> | undefined {
+  if (raw.startsWith('{')) {
+    try { return JSON.parse(raw) as Record<string, unknown> } catch { return undefined }
+  }
+  if (raw.startsWith('settings:') || raw.startsWith('settings/')) {
+    const group = raw.startsWith('settings:') ? raw.slice('settings:'.length) : raw.slice('settings/'.length)
+    return { page: 'settings', query: { group } }
+  }
+  if (raw.startsWith('threads/')) return { page: 'trigger', id: raw.slice('threads/'.length) }
+  if (raw.startsWith('trigger/')) return { page: 'trigger', id: raw.slice('trigger/'.length) }
+  if (raw.startsWith('execution/')) return { page: 'execution', id: raw.slice('execution/'.length) }
+  return { page: raw }
+}
+const routeParam = startupParams.get('route')
+if (routeParam) {
+  const parsedRoute = parsePreviewRoute(routeParam)
+  if (parsedRoute) sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route: parsedRoute, stack: [] }))
+}
 let data = structuredClone(initial)
 const originalFetch = window.fetch.bind(window)
 const response = (value: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } }))
@@ -29,9 +48,15 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   const body = typeof options?.body === 'string' ? JSON.parse(options.body) : {}
   if (method === 'GET') {
     if (path === 'search') {
-      const query = (address.searchParams.get('q') ?? '').toLowerCase()
-      return response({ tickets: data.tickets.items.filter((ticket: any) => ticket.title.toLowerCase().includes(query)),
-        threads: data.threads.items.filter((thread: any) => thread.title.toLowerCase().includes(query)), items: [] })
+      const query = (address.searchParams.get('q') ?? '').trim().toLowerCase()
+      const matchesTicket = (ticket: any) => !query || ticket.title?.toLowerCase().includes(query) || ticket.id?.toLowerCase().includes(query)
+      const matchesThread = (thread: any) => !query
+        || thread.title?.toLowerCase().includes(query)
+        || thread.key?.toLowerCase().includes(query)
+        || thread.label?.toLowerCase().includes(query)
+        || String(thread.ref?.id ?? '').toLowerCase().includes(query)
+      return response({ tickets: data.tickets.items.filter(matchesTicket),
+        threads: data.threads.items.filter(matchesThread), items: [] })
     }
     if (path === 'tickets') {
       const filter = address.searchParams.get('state') ?? 'open'
@@ -39,6 +64,30 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
       if (filter === 'person') items = items.filter((ticket: any) => ticket.stage === 'person')
       if (filter === 'working') items = items.filter((ticket: any) => ticket.stage === 'working')
       if (filter === 'idle') items = items.filter((ticket: any) => ticket.stage === 'idle')
+      return response({ items, total: items.length, next_offset: null })
+    }
+    if (path === 'decisions') {
+      const kinds = (address.searchParams.get('kind') ?? '').split(',').filter(Boolean)
+      const window = address.searchParams.get('window')
+      let items = data.decisions.items as any[]
+      if (kinds.length) items = items.filter((item: any) => kinds.includes(item.kind))
+      if (window === '24h') {
+        const latest = items.reduce((max: number, item: any) => Math.max(max, Date.parse(item.at) || 0), 0)
+        const cutoff = new Date((latest || Date.now()) - 86_400_000).toISOString()
+        items = items.filter((item: any) => item.at >= cutoff)
+      }
+      return response({ items, next_offset: null })
+    }
+    if (path === 'threads') {
+      const filter = address.searchParams.get('filter') ?? 'subscribed'
+      let items = data.threads.items as any[]
+      if (filter === 'subscribed') items = items.filter((thread: any) => thread.tickets?.some((t: any) => t.state === 'open') || thread.stage === 'subscribed')
+      else if (filter === 'evaluating') items = items.filter((thread: any) => thread.stage === 'evaluating' || thread.stage === 'queued')
+      else if (filter === 'recent') {
+        const latest = items.reduce((max: number, thread: any) => Math.max(max, Date.parse(thread.lastAt) || 0), 0)
+        const cutoff = new Date((latest || Date.now()) - 86_400_000).toISOString()
+        items = items.filter((thread: any) => thread.lastAt >= cutoff)
+      }
       return response({ items, total: items.length, next_offset: null })
     }
     if (Object.hasOwn(data, path)) return response(data[path])
@@ -92,8 +141,10 @@ function Preview() {
   const [notice, setNotice] = useState('All tasks and measurements are sample data.')
   const [epoch, setEpoch] = useState(0)
   announce = setNotice
-  document.documentElement.dataset.theme = theme
-  document.documentElement.lang = language
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    document.documentElement.lang = language
+  }, [theme, language])
   const t = useMemo(() => {
     const dictionary = language === 'zh' ? zh : en
     return (key: keyof typeof en, parameters?: Record<string, unknown>) => {

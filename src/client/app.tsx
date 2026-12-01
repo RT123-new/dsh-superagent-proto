@@ -22,6 +22,7 @@ import { When } from './widgets.tsx'
 export interface AppProps {
   t: T; openSession: (sessionId: string) => Promise<void>
   deploymentForm: DeploymentForm
+  liveEvents?: boolean
 }
 
 function Glossary({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -82,8 +83,8 @@ function SearchResults({ result, query, onClose }: { result: SearchView; query: 
         open={go({ page: 'execution', id: ticket.id })}>
         <span>{t('term.ticket')}</span><span>{ticket.stage === 'ended' ? t('ticket.ended') : ticketMark(t, ticket).label}</span>
       </Result>)}
-      {result.threads.map(thread => <Result key={thread.key} name={readableMarkers(t, thread.title)} open={go({ page: 'trigger',
-        id: thread.key })}>
+      {result.threads.map(thread => <Result key={thread.key} name={<Highlight text={readableMarkers(t, thread.title)} query={query} />}
+        open={go({ page: 'trigger', id: thread.key })}>
         <span>{t('term.thread')}</span>
       </Result>)}
       {/* Filtered triggers have no Thread and display their filter reason instead of a link. */}
@@ -130,6 +131,7 @@ function Header({ masterId }: { masterId: string | undefined }) {
     event.preventDefault()
     const text = query.trim()
     if (!text) { show(); return }
+    if (searching) return
     const request = ++latest.current
     setResult(undefined); setSearching(true)
     call('GET search', { query: { q: text } }).then(value => {
@@ -146,10 +148,16 @@ function Header({ masterId }: { masterId: string | undefined }) {
       <span className="dt-repository">{state?.setup.accounts?.repository ?? t('opsSubtitle')}</span>
     </div>
     <div className="dt-toolbar">
-      <form ref={search} className="dt-search" role="search" aria-busy={searching} onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') show() }}>
+      <form ref={search} className="dt-search" role="search" aria-busy={searching} onSubmit={submit}
+        onKeyDown={event => { if (event.key === 'Escape') show() }}
+        onBlur={event => {
+          const next = event.relatedTarget as Node | null
+          if (next && !search.current?.contains(next)) show()
+        }}>
         <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
           onChange={event => { setQuery(event.target.value); show() }} />
-        <Button type="submit" className="dt-search-submit" size="sm" variant="ghost" disabled={!query.trim() || searching}>{t('searchLabel')}</Button>
+        <Button type="submit" className="dt-search-submit" size="sm" variant="ghost" disabled={!query.trim()}
+          aria-disabled={searching || undefined}>{t('searchLabel')}</Button>
         {searching && <div className="dt-search-progress" role="status">{t('searchPending')}</div>}
         {result && <SearchResults result={result.value} query={result.query} onClose={() => { show() }} />}
       </form>
@@ -203,7 +211,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
 }
 
 /** Root panel component managing route history and shared panel state. */
-export function App({ t, openSession, deploymentForm }: AppProps) {
+export function App({ t, openSession, deploymentForm, liveEvents = false }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
   useEffect(() => { remember(location) }, [location])
   // Preserve the last opened settings group across navigation so the Settings tab reopens at it.
@@ -215,7 +223,7 @@ export function App({ t, openSession, deploymentForm }: AppProps) {
   const back = useCallback(() => move(current => ({ route: current.stack.at(-1) ?? HOME, stack: current.stack.slice(0, -1) })), [move])
   const openTab = useCallback((tab: Tab) => move(current => ({ stack: [], route: tab === 'settings'
     ? settingsRoute(lastSettingsGroup(current)) : { page: tab, id: undefined } })), [move])
-  return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
+  return <PanelProvider t={t} liveEvents={liveEvents} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
     <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
   </PanelProvider>
 }

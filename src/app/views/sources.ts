@@ -58,8 +58,8 @@ export function sourcesStatus(host: ViewHost, health: HealthMap, setup: SetupSta
 export type SourceStatusView = ReturnType<typeof sourcesStatus>[number]
 /** Replies dropped in the last 24 hours, enriched with their associated ticket and thread. */
 export function droppedReplies({ store, links }: Pick<ViewHost, 'store' | 'links'>) {
-  // Fetch the exact 24-hour dropped count so this list's length matches the overview's `dropped` metric.
-  return store.read.droppedReplies(store.read.droppedSince(dayAgo())).map(item => {
+  // Cap at 200 rows to bound memory/payload size during large outages.
+  return store.read.droppedReplies(Math.min(store.read.droppedSince(dayAgo()), 200)).map(item => {
     const ticket = item.ticketId ? store.tickets.get(item.ticketId) : undefined
     const { triggerId } = links(item.channel)
     const home = triggerId ? store.triggers.get(triggerId)?.threads[0] : undefined

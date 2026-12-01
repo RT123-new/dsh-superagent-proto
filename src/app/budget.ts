@@ -1,0 +1,250 @@
+/** Persistent SQLite token/spend accounting and pre-flight budget enforcement across coordinator, worker, and subagent sessions. */
+import { ticketOfSession } from '../executor/dsh.ts'
+import type { HealthEntry } from '../infra/health.ts'
+import type { TokenUsage } from '../infra/metrics.ts'
+import type { Settings } from '../policy.ts'
+import type { Store } from './store.ts'
+
+export type BudgetReason = 'daily_tokens' | 'daily_cost' | 'ticket_tokens'
+
+export interface ComponentUsageSummary {
+  tokens: number
+  costUsd: number
+  calls: number
+}
+
+export interface BudgetSummary {
+  day: string
+  today: {
+    tokens: number
+    costUsd: number
+    calls: number
+    byComponent: Record<'coordinator' | 'worker' | 'subagent', ComponentUsageSummary>
+  }
+  allTime: ComponentUsageSummary
+  limits: {
+    dailyTokenLimit: number | null
+    dailyCostUsdLimit: number | null
+    perTicketTokenLimit: number | null
+  }
+  exceeded: {
+    dailyTokens: boolean
+    dailyCost: boolean
+  }
+  topTickets: Array<{ ticketId: string; tokens: number; costUsd: number; calls: number }>
+}
+
+export interface BudgetStatus {
+  exceeded: boolean
+  warning: boolean
+  reason?: BudgetReason
+  summary: BudgetSummary
+}
+
+interface UsageRow {
+  input_tokens: number
+  cache_read_tokens: number
+  output_tokens: number
+  cache_write_tokens: number
+  reasoning_tokens: number
+  cost_usd: number
+  calls: number
+}
+
+const zeroSummary = (): ComponentUsageSummary => ({ tokens: 0, costUsd: 0, calls: 0 })
+const utcDay = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
+
+function sumTokens(row: Partial<UsageRow> | undefined): number {
+  if (!row) return 0
+  return Number(row.input_tokens ?? 0) + Number(row.cache_read_tokens ?? 0) + Number(row.output_tokens ?? 0)
+    + Number(row.cache_write_tokens ?? 0) + Number(row.reasoning_tokens ?? 0)
+}
+
+interface PendingDelta {
+  day: string
+  scope: string
+  input: number
+  cacheRead: number
+  output: number
+  cacheWrite: number
+  reasoning: number
+  cost: number
+  calls: number
+}
+
+/**
+ * Tracks persistent token and USD spend in SQLite (`budget_usage`) across restarts using coalesced buffered writes
+ * and enforces configured daily and per-ticket caps before launching worker sessions or dispatching assessments.
+ */
+export class BudgetGuard {
+  private lastWarnDay = ''
+  private lastExceedKey = ''
+  private readonly pending = new Map<string, PendingDelta>()
+  private flushScheduled = false
+
+  constructor(
+    private readonly store: Pick<Store, 'db' | 'atomic'>,
+    private readonly settings: () => Settings,
+    private readonly health?: HealthEntry,
+    private readonly onThreshold?: (status: BudgetStatus) => void,
+  ) {}
+
+  private accumulate(day: string, scope: string, usage: TokenUsage | undefined, costUsd: number): void {
+    const key = `${day}\0${scope}`
+    let entry = this.pending.get(key)
+    if (!entry) {
+      entry = { day, scope, input: 0, cacheRead: 0, output: 0, cacheWrite: 0, reasoning: 0, cost: 0, calls: 0 }
+      this.pending.set(key, entry)
+    }
+    entry.input += Math.max(0, Math.floor(usage?.inputCacheMiss ?? 0))
+    entry.cacheRead += Math.max(0, Math.floor(usage?.inputCacheHit ?? 0))
+    entry.output += Math.max(0, Math.floor(usage?.output ?? 0))
+    entry.cacheWrite += Math.max(0, Math.floor(usage?.cacheWrite ?? 0))
+    entry.reasoning += Math.max(0, Math.floor(usage?.reasoning ?? 0))
+    if (Number.isFinite(costUsd) && costUsd > 0) entry.cost += costUsd
+    entry.calls += 1
+  }
+
+  /** Flushes buffered token and USD usage deltas to SQLite in a single atomic transaction. */
+  flush(): void {
+    if (!this.pending.size) return
+    const batch = [...this.pending.values()]
+    this.pending.clear()
+    this.store.atomic(() => {
+      const stmt = this.store.db.prepare(
+        `INSERT INTO budget_usage (day, scope, input_tokens, cache_read_tokens, output_tokens, cache_write_tokens, reasoning_tokens, cost_usd, calls)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(day, scope) DO UPDATE SET
+           input_tokens = input_tokens + excluded.input_tokens,
+           cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+           output_tokens = output_tokens + excluded.output_tokens,
+           cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+           reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+           cost_usd = cost_usd + excluded.cost_usd,
+           calls = calls + excluded.calls`,
+      )
+      for (const item of batch) {
+        stmt.run(item.day, item.scope, item.input, item.cacheRead, item.output, item.cacheWrite, item.reasoning, item.cost, item.calls)
+      }
+    })
+  }
+
+  private readRow(day: string, scope: string): ComponentUsageSummary {
+    const row = this.store.db.prepare(
+      'SELECT input_tokens, cache_read_tokens, output_tokens, cache_write_tokens, reasoning_tokens, cost_usd, calls FROM budget_usage WHERE day = ? AND scope = ?',
+    ).get(day, scope) as Partial<UsageRow> | undefined
+    return row ? { tokens: sumTokens(row), costUsd: Number(row.cost_usd ?? 0), calls: Number(row.calls ?? 0) } : zeroSummary()
+  }
+
+  /** Buffers one model usage observation and enforces configured budget thresholds (flushing synchronously when caps exist). */
+  record(
+    info: { sessionId: string; component: 'coordinator' | 'worker' | 'subagent'; usage?: TokenUsage; costUsd: number | null },
+    nowMs = Date.now(),
+  ): void {
+    const day = utcDay(nowMs)
+    const cost = info.costUsd ?? 0
+    const ticketId = ticketOfSession(info.sessionId)
+    this.accumulate(day, 'all', info.usage, cost)
+    this.accumulate(day, `component:${info.component}`, info.usage, cost)
+    this.accumulate('total', 'all', info.usage, cost)
+    if (ticketId) this.accumulate('total', `ticket:${ticketId}`, info.usage, cost)
+
+    const exec = this.settings().executor
+    const hasLimits = exec.dailyTokenLimit != null || exec.dailyCostUsdLimit != null || exec.perTicketTokenLimit != null
+    if (!hasLimits) {
+      if (!this.flushScheduled) {
+        this.flushScheduled = true
+        queueMicrotask(() => {
+          this.flushScheduled = false
+          try { this.flush() } catch { /* Store may already be closed during test teardown. */ }
+        })
+      }
+      return
+    }
+
+    const checked = this.check(ticketId, nowMs)
+    const { summary } = checked
+    const warning = !checked.allowed ? false : Boolean(
+      (summary.limits.dailyTokenLimit !== null && summary.today.tokens >= summary.limits.dailyTokenLimit * 0.8)
+      || (summary.limits.dailyCostUsdLimit !== null && summary.today.costUsd >= summary.limits.dailyCostUsdLimit * 0.8),
+    )
+    const status: BudgetStatus = { exceeded: !checked.allowed, warning, ...(checked.reason ? { reason: checked.reason } : {}), summary }
+    const at = new Date(nowMs).toISOString()
+    if (status.exceeded) {
+      this.health?.set({
+        state: 'error',
+        detail: `Budget limit exceeded (${checked.reason ?? 'limit'}): ${summary.today.tokens} tokens / $${summary.today.costUsd.toFixed(4)} today`,
+        at,
+      })
+      const exceedKey = `${day}:${checked.reason}:${ticketId ?? ''}`
+      if (this.lastExceedKey !== exceedKey) {
+        this.lastExceedKey = exceedKey
+        this.onThreshold?.(status)
+      }
+    } else {
+      this.health?.set({
+        state: 'ready',
+        detail: warning
+          ? `Approaching budget limit: ${summary.today.tokens} tokens / $${summary.today.costUsd.toFixed(4)} today`
+          : `Within budget: ${summary.today.tokens} tokens / $${summary.today.costUsd.toFixed(4)} today`,
+        at,
+      })
+      if (warning && this.lastWarnDay !== day) {
+        this.lastWarnDay = day
+        this.onThreshold?.(status)
+      }
+    }
+  }
+
+  /** Evaluates whether work is permitted under configured daily token/USD and per-ticket token caps. */
+  check(ticketId?: string, nowMs = Date.now()): { allowed: boolean; reason?: BudgetReason; summary: BudgetSummary } {
+    this.flush()
+    const summary = this.summary(nowMs)
+    if (summary.exceeded.dailyTokens) return { allowed: false, reason: 'daily_tokens', summary }
+    if (summary.exceeded.dailyCost) return { allowed: false, reason: 'daily_cost', summary }
+    if (ticketId && summary.limits.perTicketTokenLimit !== null) {
+      const ticket = this.readRow('total', `ticket:${ticketId}`)
+      if (ticket.tokens >= summary.limits.perTicketTokenLimit) return { allowed: false, reason: 'ticket_tokens', summary }
+    }
+    return { allowed: true, summary }
+  }
+
+  /** Returns persisted daily, all-time, component, and top-ticket spend statistics. */
+  summary(nowMs = Date.now()): BudgetSummary {
+    this.flush()
+    const day = utcDay(nowMs)
+    const exec = this.settings().executor
+    const limits = {
+      dailyTokenLimit: exec.dailyTokenLimit ?? null,
+      dailyCostUsdLimit: exec.dailyCostUsdLimit ?? null,
+      perTicketTokenLimit: exec.perTicketTokenLimit ?? null,
+    }
+    const todayAll = this.readRow(day, 'all')
+    const allTime = this.readRow('total', 'all')
+    const byComponent = {
+      coordinator: this.readRow(day, 'component:coordinator'),
+      worker: this.readRow(day, 'component:worker'),
+      subagent: this.readRow(day, 'component:subagent'),
+    }
+    const ticketRows = this.store.db.prepare(
+      `SELECT scope, (input_tokens + cache_read_tokens + output_tokens + cache_write_tokens + reasoning_tokens) AS tokens, cost_usd, calls
+       FROM budget_usage WHERE day = 'total' AND scope LIKE 'ticket:%' ORDER BY tokens DESC, cost_usd DESC LIMIT 10`,
+    ).all() as Array<{ scope: string; tokens: number; cost_usd: number; calls: number }>
+    return {
+      day,
+      today: { ...todayAll, byComponent },
+      allTime,
+      limits,
+      exceeded: {
+        dailyTokens: limits.dailyTokenLimit !== null && todayAll.tokens >= limits.dailyTokenLimit,
+        dailyCost: limits.dailyCostUsdLimit !== null && todayAll.costUsd >= limits.dailyCostUsdLimit,
+      },
+      topTickets: ticketRows.map(row => ({
+        ticketId: row.scope.slice('ticket:'.length),
+        tokens: Number(row.tokens ?? 0),
+        costUsd: Number(row.cost_usd ?? 0),
+        calls: Number(row.calls ?? 0),
+      })),
+    }
+  }
+}

@@ -225,6 +225,8 @@ export interface Assignment {
   report?: { state: ReportState; summary: string; at: string }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
+  /** Whether an Input was delivered after the latest report, resolving same-millisecond ordering with `report.at`. */
+  deliveredAfterReport?: boolean
   /**
    * When a turn of its worker last ended with nothing left to run for it and nothing waiting for it: what its Session took
    * into a step before, the worker read.
@@ -242,6 +244,10 @@ export type TicketInput =
      * it waits in the Session. One delivered before reads were recorded has none, and counts as read from `deliveredAt`.
      */
     readAt?: string | null
+    /** Latest `readUntil` timestamp already reached when `readAt` was recorded at the same millisecond (so it was read after that boundary). */
+    readAfterUntil?: string
+    /** Timestamp of a `blocked`/`failed` report this human input arrived after in the same millisecond. */
+    liftsReportAt?: string
     /** The Assignment it was last delivered to. */
     deliveredTo?: string
     /** When an earlier version handed it to the worker. */
@@ -310,6 +316,8 @@ export interface Ticket {
   inputs: TicketInput[]
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
+  /** Whether an ended ticket with `undelivered` awaits `wake()`; `false` suppresses wakes until a human trigger arrives. */
+  wakePending?: boolean
   /**
    * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
    * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see
@@ -370,5 +378,6 @@ export function readUntil(ticket: Pick<Ticket, 'assignments'>, progress = true):
 export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
-  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context
+    && (input.at > report.at || input.liftsReportAt === report.at))
 }

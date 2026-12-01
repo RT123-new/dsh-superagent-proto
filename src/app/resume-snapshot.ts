@@ -5,7 +5,8 @@ import { latestAssignment, type ResumeSnapshot, type Ticket } from '../core/inde
 const summary = z.string().trim().min(1).max(400)
 const entry = z.string().trim().min(1).max(300)
 const lists = z.array(entry).max(8)
-const secrets = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|Bearer\s+\S{12,}|-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|\b(?:api[_-]?key|password|access[_-]?token|token)["']?\s*[:=]\s*["']?\S{8,})/i
+const secrets = /(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|Bearer\s+\S{12,}|Basic\s+[A-Za-z0-9+/=]{16,}|xox[baprs]-[A-Za-z0-9-]+|-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|\b(?:api[_-]?key|password|access[_-]?token|token)["']?\s*[:=]\s*["']?\S{8,})/i
+const awsAccessKey = /AKIA[0-9A-Z]{16}/
 const fields = {
   currentState: summary,
   nextAction: summary,
@@ -22,7 +23,7 @@ const sizeAndSecrets = (value: object, ctx: z.RefinementCtx) => {
   // Inspect original strings as well as serialized size; JSON escaping can hide
   // whitespace-delimited credentials (for example a newline after Bearer).
   const strings = Object.values(value).flatMap(item => Array.isArray(item) ? item : [item])
-  if (strings.some(item => typeof item === 'string' && secrets.test(item)))
+  if (strings.some(item => typeof item === 'string' && (secrets.test(item) || awsAccessKey.test(item))))
     ctx.addIssue({ code: 'custom', message: 'Snapshot may contain credentials; omit secrets' })
 }
 /** Payload offered by the worker as an optional part of its existing report. */

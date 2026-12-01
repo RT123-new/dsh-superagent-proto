@@ -82,8 +82,9 @@ def state(url):
     """Fetch health and setup status from the management API, or return None if unreachable."""
     request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
                                      headers={'x-orchestrator-request': '1'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(request, timeout=2) as response:
+        with opener.open(request, timeout=2) as response:
             value = json.load(response)
         # Keys omitted by another version read as empty so the service is not mistaken for unreachable.
         health, setup = value.get('health') or {}, value.get('setup') or {}
@@ -138,7 +139,10 @@ def stop(args, intentional=True):
     if intentional:
         (control(args.profile) / 'manually-stopped').write_text(time.strftime('%Y-%m-%dT%H:%M:%S%z') + '\n')
     for pid in pids:
-        os.kill(pid, signal.SIGINT)
+        try:
+            os.kill(pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
     deadline = time.monotonic() + args.stop_timeout
     while any(running(pid, args.profile) for pid in pids):
         if time.monotonic() >= deadline:
@@ -156,9 +160,22 @@ def prune_logs(profile):
         path.unlink(missing_ok=True)
 
 
+def pid_alive(pid):
+    """Return whether OS process `pid` still exists."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def start(args):
     session = 'dsh-' + args.profile
     pids = processes(args.profile)
+    launched_pid = None
+    log = None
     if len(pids) > 1:
         raise RuntimeError('Multiple dsh-superagent processes found; refusing to start another.')
     if not pids:
@@ -178,9 +195,10 @@ def start(args):
                    + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
         # Reuse an existing tmux session without disturbing other windows.
         target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
-        pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
+        pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), '/bin/sh', '-c', command],
                               check=True, capture_output=True, text=True).stdout.strip()
         if pane.isdigit():
+            launched_pid = int(pane)
             (control(args.profile) / 'service.pid').write_text(pane + '\n')
         print('Log: ' + str(log), flush=True)
     else:
@@ -201,6 +219,9 @@ def start(args):
             for name, detail in part_errors(current).items():
                 print(f'{name} reports an error, which a restart does not fix: {detail}')
             return code
+        if launched_pid is not None and not pid_alive(launched_pid) and not processes(args.profile):
+            status(args)
+            raise RuntimeError(f'dsh-superagent exited before becoming ready (PID {launched_pid}); inspect {log}.')
         time.sleep(1)
     status(args)
     raise RuntimeError('Startup health check timed out; inspect the log. Any running process was left intact.')

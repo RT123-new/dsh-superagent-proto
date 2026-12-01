@@ -344,6 +344,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.blockedEffects = server.blockedEffects.filter(effect => effect !== item)
     return { rearmed: true }
   } },
+  'POST effects/rearm-all': { answer: () => ({ rearmed: 0, skippedUnknown: 0, skippedInFlight: 0 }) },
+  'POST decisions/dismiss-all': { answer: () => ({ dismissed: 0 }) },
+  'POST store/prune': { body: true, answer: () => ({ dryRun: true, cutoff: '2026-01-01T00:00:00.000Z', deleted: {}, stats: { bytes: 0, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } } }) },
+  'GET diagnostics/export': { answer: () => ({ exportedAt: '2026-01-01T00:00:00.000Z', state: stateView(), metricsState: 'off' }) },
+  'GET budget': { answer: () => ({ day: '2026-01-01', today: { tokens: 0, costUsd: 0, calls: 0, byComponent: { coordinator: { tokens: 0, costUsd: 0, calls: 0 }, worker: { tokens: 0, costUsd: 0, calls: 0 }, subagent: { tokens: 0, costUsd: 0, calls: 0 } } }, allTime: { tokens: 0, costUsd: 0, calls: 0 }, limits: { dailyTokenLimit: null, dailyCostUsdLimit: null, perTicketTokenLimit: null }, exceeded: { dailyTokens: false, dailyCost: false }, topTickets: [] }) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)

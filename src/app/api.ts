@@ -8,6 +8,7 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
+import type { BudgetSummary } from './budget.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -38,6 +39,11 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   'GET effects/blocked': { query?: { limit?: number; cursor?: number }; response: { items: BlockedEffect[]; count: number; nextCursor?: string } }
   'POST effects/:kind/rearm': { body: { key: string; acknowledgeUnknownOutcome?: boolean; expectedGeneration?: number }; response: { rearmed: boolean; requiresAcknowledgement?: boolean } }
+  'POST effects/rearm-all': { body?: { kind?: string; class?: string; acknowledgeUnknownOutcome?: boolean; acknowledgeExpiredWindow?: boolean }; response: { rearmed: number; skippedUnknown: number; skippedInFlight: number } }
+  'POST decisions/dismiss-all': { body?: { window?: '24h' }; response: { dismissed: number } }
+  'POST store/prune': { body: { olderThanDays: number; dryRun?: boolean; pruneOutbox?: boolean }; response: { dryRun: boolean; cutoff: string; deleted: Record<string, number>; stats: ReturnType<import('./store.ts').Store['stats']> } }
+  'GET diagnostics/export': { response: Record<string, unknown> }
+  'GET budget': { response: BudgetSummary }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }

@@ -54,7 +54,9 @@ it('exports deterministic preview data from the panel contract fixture', async (
     url: 'https://example.invalid/issues/42', lastAt: at, createdAt: review.createdAt,
     facts: { number: { value: '#42' } }, tickets: [{ id: review.id, title: review.title, state: 'open' }] }),
     threadSummary({ title: 'Keyboard navigation in the workspace', key: 'github:51', source: 'github', lastAt: at,
-      facts: { number: { value: '#51' } }, tickets: [{ id: work.id, title: work.title, state: 'open' }] })]
+      facts: { number: { value: '#51' } }, tickets: [{ id: work.id, title: work.title, state: 'open' }] }),
+    threadSummary({ title: 'Delivery checks and receipt persistence', key: 'github:53', source: 'github', lastAt: at,
+      facts: { number: { value: '#53' } }, tickets: [{ id: checks.id, title: checks.title, state: 'open' }] })]
   const snapshots: Record<string, unknown> = {}
   const paths = ['state', 'overview', 'sources', 'settings', 'tickets', 'tickets?state=ended', 'threads', 'decisions',
     'effects/blocked', 'policy/history', 'models', 'prompts']

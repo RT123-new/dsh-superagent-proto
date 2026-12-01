@@ -42,7 +42,7 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
     }
   }, [ctx, t])
   const form = usePageForm(ctx.get('configForms')?.get<Record<string, unknown>>(ENTRY))
-  return <App t={t} openSession={openSession} deploymentForm={form} />
+  return <App t={t} openSession={openSession} deploymentForm={form} liveEvents />
 }
 
 export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']

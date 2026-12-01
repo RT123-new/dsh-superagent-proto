@@ -11,13 +11,15 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
+import { UserError, type DecisionKind, type EngineForPeople, type Ticket } from '../core/index.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import { ATTEMPT_UNKNOWN, type EffectKind, type Effects } from './effects.ts'
+import type { EventBus } from './events.ts'
+import type { BudgetGuard } from './budget.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
@@ -40,7 +42,10 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
-  readonly effects: Pick<Effects, 'blocked' | 'blockedPage' | 'blockedCount' | 'rearm'>
+  readonly effects: Pick<Effects, 'blocked' | 'blockedPage' | 'blockedCount' | 'rearm'> & Partial<Pick<Effects, 'rearmAll'>>
+  readonly events?: EventBus
+  readonly budget?: Pick<BudgetGuard, 'summary'>
+  githubWebhook?(headers: IncomingMessage['headers'], rawBody: Buffer): { status: number; body: Record<string, unknown> }
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -66,29 +71,36 @@ export interface HttpHost {
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
 class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
-async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
+async function readRawBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<Buffer> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
     const bytes = Buffer.from(chunk); size += bytes.length
     if (size > maxBytes) throw new RouteError(400, `Request exceeds ${maxBytes} bytes`)
     chunks.push(bytes)
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
+  return Buffer.concat(chunks)
+}
+async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
+  const raw = await readRawBody(req, maxBytes)
+  try { return JSON.parse(raw.toString('utf8')) as unknown }
   catch { throw new RouteError(400, 'The request body is not JSON') }
 }
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
 }
 export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
-  const host = req.headers.host
-  if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false
-  return req.headers['x-orchestrator-request'] === '1' && (req.headers.origin === undefined || req.headers.origin === `http://${host}`)
+  const host = req.headers.host?.toLowerCase()
+  if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}` && host !== `[::1]:${port}`) return false
+  const origin = req.headers.origin?.toLowerCase()
+  return req.headers['x-orchestrator-request'] === '1' && (origin === undefined || origin === `http://${host}`)
 }
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof z.ZodError) {
     const issues = error.issues.map(issue => ({ path: issue.path.join('.'), message: issue.message }))
-    return [400, { error: `Invalid settings: ${issues.map(issue => issue.path).join(', ')}`, issues }]
+    const paths = issues.map(issue => issue.path).filter(Boolean)
+    const summary = paths.length ? `Invalid settings: ${paths.join(', ')}` : `Invalid request: ${issues.map(issue => issue.message).join(', ')}`
+    return [400, { error: summary, issues }]
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
@@ -139,7 +151,7 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 export type PromptsView = ReturnType<typeof promptsView>
 
 interface Input<K extends keyof Api> {
-  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
+  params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>; signal: AbortSignal
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -196,8 +208,11 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET decisions': ({ query }) => {
       const { kind, window, offset, limit } = DecisionsQuery.parse(query)
+      if (kind.length > 512) throw new RouteError(400, 'Invalid decision kind')
+      const kinds = [...new Set(kind.split(',').filter(Boolean))]
+      if (kinds.some(token => !DECISION_KIND_SET.has(token))) throw new RouteError(400, 'Invalid decision kind')
       const since = window ? new Date(Date.now() - 86_400_000).toISOString() : ''
-      return decisionList(views(runtime), kind.split(',').filter(Boolean), offset, limit, since)
+      return decisionList(views(runtime), kinds.slice(0, DECISION_KIND_SET.size), offset, limit, since)
     },
     'POST decisions/:id/dismiss': ({ params }) => { runtime.engine.dismiss(params.id); return { dismissed: true } },
     'GET tickets': ({ query }) => {
@@ -220,6 +235,53 @@ function routes(runtime: HttpHost): Routes {
       // The server independently validates an explicit acknowledgement before rearming an unknown-outcome row.
       const { key, acknowledgeUnknownOutcome, expectedGeneration } = z.object({ key: z.string().min(1).max(512), acknowledgeUnknownOutcome: z.boolean().optional(), expectedGeneration: z.number().int().nonnegative().optional() }).strict().parse(await body())
       return runtime.effects.rearm(kind.data, key, { acknowledgeUnknownOutcome, expectedGeneration })
+    },
+    'POST effects/rearm-all': async ({ body }) => {
+      if (!runtime.effects.rearmAll) throw new RouteError(404, 'Bulk rearm is unavailable')
+      const parsed = z.object({
+        kind: z.enum(EFFECT_KINDS).optional(),
+        class: z.string().regex(/^[a-z_]+$/).optional(),
+        acknowledgeUnknownOutcome: z.boolean().optional(),
+        acknowledgeExpiredWindow: z.boolean().optional(),
+      }).strict().parse(await body())
+      return runtime.effects.rearmAll({
+        kind: parsed.kind,
+        errorClass: parsed.class,
+        acknowledgeUnknownOutcome: parsed.acknowledgeUnknownOutcome,
+        acknowledgeExpiredWindow: parsed.acknowledgeExpiredWindow,
+      })
+    },
+    'POST decisions/dismiss-all': async ({ body }) => {
+      const parsed = z.object({ window: z.literal('24h').optional() }).strict().parse(await body())
+      const since = parsed.window === '24h' ? new Date(Date.now() - 86_400_000).toISOString() : undefined
+      return { dismissed: store.read.dismissAllUnavailable(since) }
+    },
+    'POST store/prune': async ({ body }) => {
+      const parsed = z.object({
+        olderThanDays: z.number().int().min(1).max(3650),
+        dryRun: z.boolean().default(true),
+        pruneOutbox: z.boolean().default(false),
+      }).strict().parse(await body())
+      const result = store.prune(parsed)
+      return { ...result, stats: store.stats() }
+    },
+    'GET diagnostics/export': () => {
+      const dbStats = typeof (store as Partial<Store>).stats === 'function' ? store.stats() : undefined
+      return {
+        exportedAt: new Date().toISOString(),
+        state: stateView(runtime),
+        ...(dbStats ? { dbStats } : {}),
+        blocked: {
+          count: runtime.effects.blockedCount(),
+          sample: runtime.effects.blockedPage({ limit: 50 }).map(row => blockedItem(row.kind, row)),
+        },
+        ...(runtime.budget ? { budget: runtime.budget.summary() } : {}),
+        ...metricsFields(runtime),
+      }
+    },
+    'GET budget': () => {
+      if (!runtime.budget) throw new RouteError(404, 'Budget tracking unavailable')
+      return runtime.budget.summary()
     },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
@@ -257,6 +319,9 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
+const DECISION_KINDS = ['ignore', 'accept', 'reopen', 'stop', 'unavailable'] as const satisfies readonly DecisionKind[]
+const DECISION_KIND_SET: ReadonlySet<string> = new Set(DECISION_KINDS)
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', '::1', 'localhost'])
 const EFFECT_KINDS = ['assessment', 'launch', 'delivery', 'relay', 'notice', 'reply'] as const satisfies readonly EffectKind[]
 const BlockedQuery = z.object({ limit: z.coerce.number().int().min(1).max(1000).default(200), cursor: z.coerce.number().int().nonnegative().optional() }).strict()
 const ERROR_CLASSES: ReadonlySet<string> = new Set(['cancelled', 'unauthorized', 'permanent', 'programming_error', 'rate_limited', 'provider_temporary', 'transient'])
@@ -266,20 +331,84 @@ export function blockedItem(kind: EffectKind, row: { key: string; error: string;
   return { kind, key: row.key, class: ERROR_CLASSES.has(found) ? found : 'unknown', attempts: row.attempts, since: row.since, attemptUnknown: row.error.endsWith(` ${ATTEMPT_UNKNOWN}`) || row.error === ATTEMPT_UNKNOWN, generation: row.generation }
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
-  if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
+  if (!LOOPBACK_HOSTS.has(ctx.webServer.host.toLowerCase())) throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
-      const url = new URL(req.url ?? '/', 'http://localhost')
-      if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      const controller = new AbortController()
+      const onReqClose = () => { if (!req.complete) controller.abort() }
+      const onResClose = () => { if (!res.writableEnded) controller.abort() }
+      req.on?.('close', onReqClose)
+      res.on?.('close', onResClose)
       try {
+        let url: URL
+        try { url = new URL(req.url ?? '/', 'http://localhost') }
+        catch { throw new RouteError(400, 'Malformed request URL') }
+        if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
+        if ((req.method ?? 'GET') === 'POST' && url.pathname === '/orchestrator/api/webhooks/github') {
+          if (!runtime.githubWebhook) { json(res, 404, { error: 'GitHub webhooks are not enabled' }); return }
+          const rawBody = await readRawBody(req, 1024 * 1024)
+          await runtime.ready
+          const result = runtime.githubWebhook(req.headers, rawBody)
+          json(res, result.status, result.body)
+          return
+        }
+        if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
         await runtime.ready
+        if ((req.method ?? 'GET') === 'GET' && url.pathname === '/orchestrator/api/events') {
+          if (!runtime.events) { json(res, 404, { error: 'Event stream unavailable' }); return }
+          const rawSince = (Array.isArray(req.headers['last-event-id']) ? req.headers['last-event-id'][0] : req.headers['last-event-id'])
+            ?? url.searchParams.get('since') ?? undefined
+          const lastEventId = rawSince !== undefined && /^\d+$/.test(rawSince) ? Number(rawSince) : undefined
+          let unsubscribe: (() => void) | undefined
+          let heartbeat: ReturnType<typeof setInterval> | undefined
+          let headersSent = false
+          const backlog: string[] = []
+          const cleanup = () => {
+            clearInterval(heartbeat)
+            unsubscribe?.()
+            unsubscribe = undefined
+            if (!res.writableEnded) res.end()
+          }
+          unsubscribe = runtime.events.subscribe(event => {
+            if (controller.signal.aborted || res.writableEnded) { cleanup(); return }
+            const frame = `event: ${event.kind}\nid: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`
+            if (!headersSent) { backlog.push(frame); return }
+            try { res.write(frame) } catch { cleanup() }
+          }, { lastEventId })
+          if (!unsubscribe) { json(res, 503, { error: 'Too many event stream clients' }); return }
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-store',
+            connection: 'keep-alive',
+            'x-content-type-options': 'nosniff',
+          })
+          headersSent = true
+          res.write(`event: ready\nid: ${runtime.events.latestId()}\ndata: {}\n\n${backlog.join('')}`)
+          heartbeat = setInterval(() => {
+            if (controller.signal.aborted || res.writableEnded) { cleanup(); return }
+            try { res.write(': keepalive\n\n') } catch { cleanup() }
+          }, 25_000)
+          heartbeat.unref?.()
+          await new Promise<void>(resolve => {
+            const done = () => { cleanup(); resolve() }
+            if (controller.signal.aborted) done()
+            else controller.signal.addEventListener('abort', done, { once: true })
+          })
+          return
+        }
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
-      } catch (error) { json(res, ...failure(error)) }
+        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes),
+          signal: controller.signal }))
+      } catch (error) {
+        if (!res.writableEnded && !res.headersSent) json(res, ...failure(error))
+        else if (!res.writableEnded) res.end()
+      } finally {
+        req.off?.('close', onReqClose)
+        res.off?.('close', onResClose)
+      }
     } })]
   return () => { for (const dispose of disposers) dispose() }
 }

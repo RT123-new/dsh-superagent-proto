@@ -86,6 +86,10 @@ export class Settings {
   private readonly syncs = new Map<string, HealthEntry>()
   /** Pending exponential-backoff retry timer and last wait duration (ms) per source after a failed sync. */
   private readonly retries = new Map<string, { timer: ReturnType<typeof setTimeout>; wait: number }>()
+  /** Monotonic counter incremented when a sync succeeds, so a losing concurrent SettingsConflict does not overwrite ready health. */
+  private readonly syncWins = new Map<string, number>()
+  /** Monotonic counter incremented when a source's sync is disabled, so an in-flight sync does not overwrite paused health. */
+  private readonly syncDisabled = new Map<string, number>()
   constructor(private readonly host: SettingsHost) {
     host.lifetime.addEventListener('abort', () => { for (const { timer } of this.retries.values()) clearTimeout(timer) }, { once: true })
   }
@@ -185,6 +189,7 @@ export class Settings {
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
     const restarting = setupChanged(old, settings) || !this.host.setup.configured()
+    const syncableBefore = new Set(this.syncable())
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
@@ -195,6 +200,14 @@ export class Settings {
       if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings), store.blockRevision(block)))
       if (before !== after) engine.policyChanged(before, after, effects)
     })
+    const syncableAfter = new Set(this.syncable())
+    for (const [sourceId, entry] of this.syncs) {
+      if (!syncableAfter.has(sourceId) && (syncableBefore.has(sourceId) || this.retries.has(sourceId) || entry.get()?.state === 'error')) {
+        this.retrySync(sourceId, false)
+        this.syncDisabled.set(sourceId, (this.syncDisabled.get(sourceId) ?? 0) + 1)
+        entry.set({ state: 'paused', detail: 'Sync disabled', at: now() })
+      }
+    }
     if (old.executor.maxWorkers !== settings.executor.maxWorkers) this.host.executorChanged?.()
     // Rewrite worker command shims immediately when `blockedCommands` changes.
     const blocked = settings.executor.blockedCommands
@@ -244,21 +257,31 @@ export class Settings {
     const { store, sources } = this.host
     if (!this.syncable().includes(id)) throw new UserError('nothingToSync', { source: id })
     const health = this.syncHealth(id)
+    const winBefore = this.syncWins.get(id) ?? 0
+    const disabledBefore = this.syncDisabled.get(id) ?? 0
     try {
       const revision = store.blockRevision('policy')
       const part = await sources.kind(id)!.policy!.sync!.run(this.host.sourceHost, sources.policyPart(id)!, this.host.lifetime)
+      if ((this.syncDisabled.get(id) ?? 0) !== disabledBefore || !this.syncable().includes(id)) {
+        throw new UserError('nothingToSync', { source: id })
+      }
       if (revision !== store.blockRevision('policy')) throw new SettingsConflict('Policy changed during synchronization. Retry with the current settings.')
       const policy = store.settings().policy
       // Skip saving a new revision when the synced list is unchanged.
       if (JSON.stringify(part) !== JSON.stringify(policy.sources[id])) {
         await this.save('policy', { ...policy, sources: { ...policy.sources, [id]: part } }, revision, 'sync')
       }
+      this.syncWins.set(id, (this.syncWins.get(id) ?? 0) + 1)
       health.set({ state: 'ready', detail: `${part.allowed.length} allowed`, at: now() })
       this.retrySync(id, false)
       return part
     } catch (error) {
-      health.set({ state: 'error', detail: String(error), at: now() })
-      this.retrySync(id, true)
+      const disabled = (this.syncDisabled.get(id) ?? 0) !== disabledBefore
+      const outrunBySync = error instanceof SettingsConflict && (this.syncWins.get(id) ?? 0) !== winBefore
+      if (!disabled && !outrunBySync) {
+        health.set({ state: 'error', detail: String(error), at: now() })
+        this.retrySync(id, true)
+      }
       throw error
     }
   }

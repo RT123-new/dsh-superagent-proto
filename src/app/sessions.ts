@@ -20,6 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import type { Pricing, TokenUsage } from '../infra/metrics.ts'
 import type { Probe } from '../infra/metrics-probe.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -36,6 +37,10 @@ export interface SessionsHost {
   closing(): boolean
   /** Optional instrumentation; absent means none. */
   readonly probe?: Probe
+  /** Optional model pricing resolver for cost attribution; unconfigured leaves `costUsd` as `null`. */
+  readonly pricing?: Pricing | ((sessionId: string, component: 'coordinator' | 'worker' | 'subagent') => Pricing | undefined)
+  /** Optional usage/spend hook invoked after each usage report is observed. */
+  readonly onUsage?: (info: { sessionId: string; component: 'coordinator' | 'worker' | 'subagent'; usage?: TokenUsage; costUsd: number | null }) => void
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
@@ -63,7 +68,8 @@ declare module '@deepseek-ai/cordis' {
  * messages other Sessions, or edits documents.
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+  'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+const MASTER_TOOLS = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -80,7 +86,7 @@ const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|
  */
 function noWait({ name, arguments: input }: { name: string; arguments: unknown }, routed: () => boolean): string | undefined {
   const args = (input ?? {}) as { command?: unknown; timeoutMs?: unknown; run_in_background?: unknown; wait?: unknown; timeout_ms?: unknown }
-  if (name === 'bash') {
+  if (name === 'bash' || name === 'pwsh') {
     const sleeps = typeof args.command === 'string' && SLEEP.test(args.command)
     if (sleeps || typeof args.timeoutMs === 'number' && args.timeoutMs > 30_000) return NO_WAIT
     if (args.timeoutMs === undefined && args.run_in_background !== true && !routed()) return DEFAULT_WAIT
@@ -103,7 +109,7 @@ export class Sessions {
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
-    this.agentDelivery = new AgentDelivery(host.context)
+    this.agentDelivery = new (AgentDelivery as new (ctx: Context, delivered?: never) => AgentDelivery)(host.context, (host.store as { delivered?: unknown }).delivered as never)
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
@@ -115,10 +121,7 @@ export class Sessions {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
-    // Provider-reported usage of each committed assistant message, by component. Only this terminal event carries usage (no stream
-    // deltas), and each message object is counted once; a message missing usage is counted as an unknown report.
-    // Bounded stable settlement identities, not object identities: reconstructed/replayed events must not bill twice.
-    // Once full, stop collecting new usage rather than silently evict old identities and double count replays.
+    // Bounded stable settlement identities (LRU at 10k), not object identities: reconstructed/replayed events within the window must not bill twice.
     const counted = new Set<string>()
     ctx.on('session/event', (session, event) => {
       if (event.type === 'assistant/message' && this.host.probe?.enabled) {
@@ -128,12 +131,19 @@ export class Sessions {
         if (component) {
           const identity = JSON.stringify([session.id, event.data.turn, event.data.step, event.data.message.id])
           if (!counted.has(identity)) {
-            if (counted.size >= 10_000) this.host.probe.count('usage_identity_overflow')
-            else {
-              counted.add(identity)
-              const usage = event.data.usage
-              this.host.probe.usage(component, usage && { inputCacheMiss: usage.inputTokens, inputCacheHit: usage.cacheReadTokens, output: usage.outputTokens, cacheWrite: usage.cacheWriteTokens, reasoning: usage.reasoningTokens })
+            if (counted.size >= 10_000) {
+              this.host.probe.count('usage_identity_overflow')
+              counted.delete(counted.keys().next().value!)
             }
+            counted.add(identity)
+            const usage = event.data.usage
+            const normalized = usage && { inputCacheMiss: usage.inputTokens, inputCacheHit: usage.cacheReadTokens, output: usage.outputTokens, cacheWrite: usage.cacheWriteTokens, reasoning: usage.reasoningTokens }
+            const pricing = typeof this.host.pricing === 'function' ? this.host.pricing(session.id, component) : this.host.pricing
+            const recorded = this.host.probe.usage(component, normalized, pricing)
+            this.host.onUsage?.({ sessionId: session.id, component, usage: normalized, costUsd: recorded?.costUsd ?? null })
+          } else {
+            counted.delete(identity)
+            counted.add(identity)
           }
         }
       }
@@ -162,7 +172,8 @@ export class Sessions {
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', authorize: () => void = () => {}): Promise<Agent> {
     let createIssued = false
-    try { return await this.ensureGuarded(id, cwd, title, role, authorize, () => { createIssued = true }) }
+    let decorated = false
+    try { return await this.ensureGuarded(id, cwd, title, role, authorize, () => { createIssued = true }, () => { decorated = true }) }
     catch (error) {
       // The framework cannot cancel or dispose a started create, so a session may now exist for an assignment that no longer
       // holds authority. Surface it (log, counter, bounded list) instead of leaving it silent; delivery to it stays refused.
@@ -174,14 +185,14 @@ export class Sessions {
         this.unresolved.set(id, kind); this.host.probe?.count('session_create_unresolved')
         this.ctx.logger.warn('dsh-superagent: session %s may exist after its assignment stopped during creation (%s); the framework offers no disposal', id, kind)
       }
-      // A privilege granted earlier to a reused session must not outlive its ticket: drop to the default preset once the ticket ended.
+      // A privilege granted earlier to a reused session, or tools registered just before a late authorize() failure, must not outlive its authorization.
       const existing = this.ctx.agents.get(id as SessionId)
       const ticketId = ticketOfSession(id)
       if (existing && ticketId !== undefined) {
         const stored = this.host.store.tickets.get(ticketId)
-        if (!stored || !liveTicket(stored)) {
+        if (!stored || !liveTicket(stored) || decorated) {
           this.ctx.permissionPresets.set(existing.session, this.ctx.permissionPresets.defaultPreset)
-          // Its tools, prompt section and skills were granted for the ended ticket. A later authorized ensure decorates afresh.
+          // Its tools, prompt section and skills were granted for the ended or failed-authorize ticket. A later authorized ensure decorates afresh.
           this.release(existing)
         }
       }
@@ -196,7 +207,7 @@ export class Sessions {
   /** Sessions whose creation overlapped a cancelled assignment and that were not later adopted by an authorized `ensure`. */
   unresolvedSessions(): ReadonlyMap<string, string> { return this.unresolved }
   private readonly unresolved = new Map<string, string>()
-  private async ensureGuarded(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', authorize: () => void, created: () => void): Promise<Agent> {
+  private async ensureGuarded(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', authorize: () => void, created: () => void, onDecorated: () => void): Promise<Agent> {
     const ctx = this.ctx
     authorize()
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -208,6 +219,7 @@ export class Sessions {
       created()
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      ;(this.host.store as { delivered?: { clear?: (s: string) => void } }).delivered?.clear?.(id)
       authorize()
       result = await ctx.sessionController.resolveAgent(id as SessionId)
       authorize()
@@ -217,6 +229,7 @@ export class Sessions {
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model, authorize)
     authorize()
     await this.decorate(result.agent, authorize)
+    onDecorated()
     authorize()
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     authorize()
@@ -363,7 +376,9 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      const parent = scopeParentOf(agent)
+      const allow = MASTER_TOOLS.filter(name => name !== 'pwsh' || agent.ctx.tools.get(name, parent))
+      binding.disposers.push(agent.ctx.tools.restrict({ allow }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.

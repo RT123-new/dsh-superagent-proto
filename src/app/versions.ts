@@ -29,6 +29,25 @@ export class Versions<V extends { revision: number }> {
   /** Stores a snapshot without advancing the current revision pointer (e.g., to record an initial built-in baseline). */
   keep(version: V): void { this.store.set(this.family(version.revision), version) }
   list(limit = Infinity): V[] {
+    if (!Number.isFinite(limit)) {
+      return this.store.keys(this.family).flatMap(name => this.store.get(name) ?? []).sort((a, b) => b.revision - a.revision)
+    }
+    if (limit <= 0) return []
+    const rev = this.revision()
+    if (rev > 0) {
+      const items: V[] = []
+      for (let r = rev; r >= 1 && items.length < limit; r--) {
+        const item = this.get(r)
+        if (item) items.push(item)
+      }
+      if (items.length === Math.min(limit, rev)) {
+        if (items.length < limit) {
+          const base = this.get(0)
+          if (base) items.push(base)
+        }
+        return items
+      }
+    }
     return this.store.keys(this.family).flatMap(name => this.store.get(name) ?? []).sort((a, b) => b.revision - a.revision).slice(0, limit)
   }
 }

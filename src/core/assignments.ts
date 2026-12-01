@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import { latestAssignment, liveTicket, readUntil, runningAssignment } from './model.ts'
 import type { ReportState, ResumeSnapshotInput, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -53,7 +53,9 @@ export class Assignments extends EnginePart {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
     ticket.undelivered = ticket.undelivered.filter(id => !inputIds.includes(id)); ticket.updatedAt = this.now()
-    runningAssignment(ticket)!.deliveredAt = ticket.updatedAt
+    const running = runningAssignment(ticket)!
+    running.deliveredAt = ticket.updatedAt
+    running.deliveredAfterReport = true
     for (const input of ticket.inputs) {
       if (input.kind === 'trigger' && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
     }
@@ -64,7 +66,14 @@ export class Assignments extends EnginePart {
   read(ticketId: string, inputIds: string[]): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
-    for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
+    const curUntil = readUntil(ticket), at = this.now()
+    for (const input of ticket.inputs) {
+      if (input.kind !== 'trigger' || !inputIds.includes(input.id)) continue
+      if (!input.readAt) {
+        input.readAt = at
+        if (curUntil && curUntil >= at) input.readAfterUntil = curUntil
+      }
+    }
     this.repo.tickets.save(ticket)
   }
   turnEnded(ticketId: string, assignmentId: string): void {
@@ -90,7 +99,7 @@ export class Assignments extends EnginePart {
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
     const report = running.report
-    const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
+    const busy = running.deliveredAfterReport ?? (!!running.deliveredAt && !!report && running.deliveredAt >= report.at)
     const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
@@ -124,6 +133,8 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
+    if (assignment.deliveredAt) assignment.deliveredAfterReport = false
+    else delete assignment.deliveredAfterReport
     assignment.report = { state: report.state, summary: report.summary, at }
     if (report.resumeSnapshot) {
       // Do not increment revision for a verbatim duplicate; identity/time are owned by the host.

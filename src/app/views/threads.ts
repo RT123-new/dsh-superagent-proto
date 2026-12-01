@@ -10,13 +10,16 @@ export function threadList(host: ViewHost, filter: ThreadFilter, offset: number,
   const { store } = host
   const view = snapshot(host)
   const since = dayAgo()
+  if (filter === 'all' || filter === 'recent') {
+    const rows = store.read.threadsPage({ since: filter === 'recent' ? since : undefined }, offset, limit)
+    return { items: rows.items.map(thread => threadSummary(view, thread)), total: rows.total,
+      next_offset: offset + limit < rows.total ? offset + limit : null }
+  }
   const open = new Set(store.tickets.open().map(ticket => ticket.id))
   const live = (thread: Thread) => thread.subscriptions.some(id => open.has(id))
   const lastAt = (thread: Thread) => thread.lastAt ?? thread.createdAt
-  const kept = (thread: Thread) => filter === 'recent' ? lastAt(thread) >= since
-    : filter === 'all' || (filter === 'subscribed' ? live(thread) : !!thread.evaluating || awaitingEval(view, thread).length > 0)
-  const candidates = filter === 'subscribed' ? store.read.subscribedThreads()
-    : filter === 'evaluating' ? store.threads.active() : store.threads.list()
+  const kept = (thread: Thread) => filter === 'subscribed' ? live(thread) : !!thread.evaluating || awaitingEval(view, thread).length > 0
+  const candidates = filter === 'subscribed' ? store.read.subscribedThreads() : store.threads.active()
   const threads = candidates.filter(kept).sort((a, b) => lastAt(b).localeCompare(lastAt(a)))
   const result = page(threads, offset, limit)
   return { ...result, items: result.items.map(thread => threadSummary(view, thread)) }
@@ -71,10 +74,11 @@ export function search(host: ViewHost, query: string, links: Pick<TextCache, 'en
   const lower = value.toLowerCase()
   // Match tickets by threads they own (e.g., bound PRs) or subscribe to, as well as by title.
   const namedKeys = new Set(named.threads)
-  // A title match needs no subscription scan. Plain text searches with no named threads never build the subscription index.
+  // A title match uses the indexed SQLite query; named-thread searches also check ticket follow/subscription links.
   const matches = (ticket: Ticket) => ticket.title.toLowerCase().includes(lower) || (namedKeys.size > 0 &&
     ((ticket.follows ?? []).some(follow => namedKeys.has(follow.thread)) || view.threadsOf(ticket.id).some(thread => namedKeys.has(thread.key))))
-  const tickets = store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10).map(ticketSummary)
+  const matchedTickets = namedKeys.size === 0 ? store.read.searchTicketsByTitle(value, 10) : store.tickets.list().filter(matches).sort(newestFirst).slice(0, 10)
+  const tickets = matchedTickets.map(ticketSummary)
   // Omit automated triggers from threads already included in `threads`.
   const shownThreads = new Set(threads.map(thread => thread.key))
   const item = (trigger: Trigger) => {

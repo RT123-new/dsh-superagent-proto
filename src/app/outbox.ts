@@ -82,13 +82,17 @@ export class Outbox implements OutboxPort {
     // bounds the first key use conservatively), another invocation could duplicate that accepted send, so the refusal
     // must happen BEFORE the next provider contact; parking only after a failed dispatch would be too late.
     const window = sources.channelIdempotencyWindow(receipt.channel.source)
-    if (window !== undefined && receipt.providerContact) {
+    if (window !== undefined && receipt.providerContact && receipt.unknownAcknowledged !== true) {
       const queuedAt = receipt.queuedAt ? Date.parse(receipt.queuedAt) : Number.NaN, now = Date.now()
       // Missing, invalid, or future timestamps cannot establish that a previous key use remains inside its window.
       if (!Number.isFinite(queuedAt) || queuedAt > now || now - queuedAt >= window)
         throw new AttemptUnknownError(new Error('the provider idempotency window may have expired after a possibly-accepted attempt'))
     }
-    if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); this.queued.delete(id); return }
+    if (!sources.channelAllowed(receipt.channel)) {
+      store.atomic(() => { store.receipts.settle(receipt, 'channelIgnored'); this.host.effects.cancel('reply', id) })
+      this.queued.delete(id)
+      return
+    }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
     let result: 'sent' | 'gone' | 'waiting'
     try { result = await sources.send(receipt, commands) }
@@ -103,7 +107,10 @@ export class Outbox implements OutboxPort {
       throw error
     }
     if (result === 'waiting') throw new Later('The Source is not installed')
-    store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
+    store.atomic(() => {
+      store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
+      this.host.effects.cancel?.('reply', id)
+    })
     // Receipt queued -> the Source acknowledged the send; a `gone` target is counted apart, never as a response.
     const at = this.queued.get(id); this.queued.delete(id)
     if (result === 'gone') this.host.probe?.count('reply_gone')

@@ -43,7 +43,7 @@ it('stopped while the skills scope is unavailable: no tool is registered when th
   await expect(pending).rejects.toThrow('Assignment cancelled')
   expect(names(sessionId)).toEqual([])
 })
-it('characterization: ensure stopped after the tools registered leaves them registered on the stopped worker (the preset is dropped, the binding is not released)', async () => {
+it('ensure stopped after the tools registered releases them and drops the preset even while the ticket is still live', async () => {
   const { sessionId } = await setup()
   const sessions = h!.runtime.sessions as unknown as { ensure(id: string, cwd: string, title: string, role: 'worker', authorize: () => void): Promise<Agent> }
   const ticket = h!.runtime.store.tickets.list()[0]!
@@ -51,7 +51,7 @@ it('characterization: ensure stopped after the tools registered leaves them regi
   const pending = sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', () => { const n = names(sessionId).length; seen = Math.max(seen, n); if (n > 0) throw new Error('Assignment cancelled') })
   await expect(pending).rejects.toThrow('Assignment cancelled')
   expect(seen).toBeGreaterThan(0)
-  expect(names(sessionId)).toContain('orchestrator_report')
+  expect(names(sessionId)).toEqual([])
 })
 it('what a leftover tool does once its ticket ended: orchestrator_report refuses and records nothing', async () => {
   h = await startRuntime()

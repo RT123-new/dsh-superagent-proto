@@ -17,7 +17,8 @@ import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
-import { resumeSnapshotHint } from '../app/resume-snapshot.ts'
+import { resumeSnapshotHint, validatedResumeSnapshot } from '../app/resume-snapshot.ts'
+import { KV } from '../kv.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { currentOwner, foreignOwnerMayBeLive, inspectPreparation, preparationIdentity, writePreparation, type PreparationRecord } from './workspace.ts'
@@ -78,7 +79,7 @@ export interface ExecutorHost {
     | 'assignmentInterrupted'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
-  readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle'> & Partial<Pick<Effects, 'wake'>>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
@@ -87,6 +88,8 @@ export interface ExecutorHost {
   /** Prepare-command timeout override for tests; defaults to `PREPARE_TIMEOUT_MS`. */
   readonly prepareTimeoutMs?: number
   readonly lifetime: AbortSignal
+  /** Main orchestrator Session ID, when available, for session timeline observation. */
+  readonly masterId?: string
   /** Optional instrumentation; absent means none. */
   readonly probe?: Probe
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
@@ -98,6 +101,8 @@ export interface ExecutorHost {
   sourceInstalled?(ticket: Ticket, signal?: AbortSignal): Promise<boolean>
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
+  /** Optional pre-flight budget gate per ticket; when disallowed, launch and delivery defer via `Later`. */
+  budgetAllowed?(ticketId: string): { allowed: boolean; reason?: string }
   /** Execution environment variables for `ticket`, passed to its workspace prepare command. */
   environment(ticket: Ticket): Variable[]
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
@@ -186,6 +191,8 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
   return input.kind === 'text' ? input.text : undefined
 }
+const SLOT_PRIORITY: Readonly<Record<'launch' | 'wake' | 'person', number>> = { launch: 1, wake: 2, person: 3 }
+
 /**
  * Tracks active and starting worker sessions against the configured concurrency limit: a ticket holds a slot while its
  * worker's turn runs, while its shell jobs or subagents run after that turn ended, and while a launch or wake starts that worker.
@@ -193,13 +200,23 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
  * and allows one extra slot beyond the limit for human follow-ups (`by === 'person'`) so they never wait behind new launches.
  */
 export class WorkerSlots {
-  /** Tickets currently holding a startup slot, mapped to whether the start is a launch, a wake, or a wake for a person's message. */
+  /** Tickets currently holding a startup slot, mapped to the highest-priority active reservation (`person` > `wake` > `launch`). */
   private readonly starting = new Map<string, 'launch' | 'wake' | 'person'>()
+  /** Individual startup reservation tokens per ticket, supporting overlapping launch/wake/person reservations. */
+  private readonly tokens = new Map<string, Map<symbol, 'launch' | 'wake' | 'person'>>()
   /**
    * @param running - Returns the ticket IDs whose worker holds a slot (see `DshExecutor.running`).
    * @param max - Returns the configured maximum number of concurrent worker slots.
    */
   constructor(private readonly running: () => string[], private readonly max: () => number) {}
+  /** Recomputes `starting[ticketId]` from `tokens[ticketId]` using `person` > `wake` > `launch` priority. */
+  private sync(ticketId: string): void {
+    const held = this.tokens.get(ticketId)
+    if (!held?.size) { this.tokens.delete(ticketId); this.starting.delete(ticketId); return }
+    let best: 'launch' | 'wake' | 'person' = 'launch'
+    for (const by of held.values()) if (SLOT_PRIORITY[by] > SLOT_PRIORITY[best]) best = by
+    this.starting.set(ticketId, best)
+  }
   /**
    * Disjoint slot states: `busy` are tickets whose worker runs, `preparing` are starting reservations that do not (yet) run.
    * A ticket in both sets counts once, as busy, so the states never double count; `capacity` is the configured maximum.
@@ -216,18 +233,31 @@ export class WorkerSlots {
     return this.max() - new Set([...this.running(), ...wakes]).size
   }
   /**
-   * Reserves a startup slot for `ticketId`; idempotent if `ticketId` already holds a starting slot.
+   * Reserves a startup slot for `ticketId`, returning a token to pass to `free(ticketId, token)`.
+   * Overlapping reservations on `ticketId` share one slot and track each token individually (`person` > `wake` > `launch`).
    * A wake for a person's message (`by === 'person'`) may use one extra slot beyond `max()`.
-   * Call `free(ticketId)` once the worker turn is running or the launch/wake attempt ends.
+   * Call `free(ticketId, token)` once the worker turn is running or the launch/wake attempt ends.
    * @throws Later when no slot is free.
    */
-  reserve(ticketId: string, by: 'launch' | 'wake' | 'person'): void {
-    if (this.starting.has(ticketId)) return
-    if (this.used() >= this.max() + (by === 'person' ? 1 : 0)) throw new Later('No worker slot is free')
-    this.starting.set(ticketId, by)
+  reserve(ticketId: string, by: 'launch' | 'wake' | 'person'): symbol {
+    if (!this.starting.has(ticketId) && this.used() >= this.max() + (by === 'person' ? 1 : 0)) {
+      throw new Later('No worker slot is free')
+    }
+    const token = Symbol(by)
+    let held = this.tokens.get(ticketId)
+    if (!held) { held = new Map(); this.tokens.set(ticketId, held) }
+    held.set(token, by)
+    this.sync(ticketId)
+    return token
   }
-  /** Releases `ticketId`'s starting slot once its worker session is running or the launch/wake attempt has ended. */
-  free(ticketId: string): void { this.starting.delete(ticketId) }
+  /** Releases `token` (or all tokens for `ticketId` when omitted), deleting `ticketId` only when no reservation remains. */
+  free(ticketId: string, token?: symbol): void {
+    if (token === undefined) { this.tokens.delete(ticketId); this.starting.delete(ticketId); return }
+    const held = this.tokens.get(ticketId)
+    if (!held) return
+    held.delete(token)
+    this.sync(ticketId)
+  }
 }
 
 /**
@@ -270,6 +300,14 @@ export class DshExecutor implements Executor {
   private readonly preparing = new Map<string, Promise<void>>()
   /** Failed provider quiescence proofs block reuse even if the failure record cannot be written. */
   private readonly uncertainPreparations = new Set<string>()
+  /** Active or last-prompted assignment ID per ticket, cleared when that assignment stops. */
+  private readonly boundAssignments = new Map<string, string>()
+  /** Snapshot revision already injected at `launch()` for a given assignment ID, avoiding duplicate injection on `resumed` input. */
+  private readonly launchedSnapshotRevision = new Map<string, number>()
+  /** Monotonic counter ensuring 30-minute killed-job prompt IDs never collide across turns. */
+  private killedSeq = 0
+  /** Returns the assignment ID currently bound to `ticketId`'s worker turn, if any. */
+  boundAssignment(ticketId: string): string | undefined { return this.boundAssignments.get(ticketId) }
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.probe = host.probe ?? new ProbeImpl(undefined)
@@ -348,13 +386,16 @@ export class DshExecutor implements Executor {
     const mark = (record: PreparationRecord): Promise<void> =>
       writePreparation(this.host.machine.stateDir, name, record).catch(() => {})
     await mkdir(dirname(directory), { recursive: true })
-    if (cancel.aborted) throw new PreparationCancelled()
+    if (cancel.aborted || this.host.lifetime.aborted) throw new PreparationCancelled()
     // Do not start a process range whose ownership cannot be recorded: fail closed before the command runs.
     await writePreparation(this.host.machine.stateDir, name, { state: 'preparing', identity, directory, at: now(), owner: currentOwner() })
       .catch((error: unknown) => { throw new PrepareFailed(`The preparation state could not be persisted, so the prepare command was not run: ${String(error)}`) })
     const command = this.host.store.settings().executor.prepare.trim()
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
-    if (cancel.aborted) throw new PreparationCancelled()
+    if (cancel.aborted || this.host.lifetime.aborted) {
+      await mark({ state: 'cancelled', identity, directory, at: now(), detail: 'The assignment was cancelled or the host stopped' })
+      throw new PreparationCancelled()
+    }
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const timeout = AbortSignal.timeout(this.host.prepareTimeoutMs ?? PREPARE_TIMEOUT_MS)
     const signal = AbortSignal.any([this.host.lifetime, timeout, cancel])
@@ -365,7 +406,7 @@ export class DshExecutor implements Executor {
           await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
           throw error
         })
-      if (cancel.aborted) throw new PreparationCancelled()
+      if (cancel.aborted || this.host.lifetime.aborted) throw new PreparationCancelled()
       await mkdir(directory, { recursive: true })
       await verifyDirectory(directory, this.host.context.subprocess, signal)
     } catch (error) {
@@ -380,12 +421,15 @@ export class DshExecutor implements Executor {
         ...(error instanceof PreparationQuiescenceUnknown ? { quiescence: 'unknown' as const } : {}) })
       throw error instanceof PrepareFailed ? error : new PrepareFailed(`The prepare command failed: ${detail}`)
     }
-    // The workspace is prepared only while the configuration it prepared under is still current; if it changed
-    // mid-preparation, the launch waits and runs again under the new one rather than accepting a stale result.
-    if (this.identity() !== identity) throw new Later('The preparation configuration changed while the workspace prepared')
-    if (cancel.aborted) {
+    if (cancel.aborted || this.host.lifetime.aborted) {
       await mark({ state: 'cancelled', identity, directory, at: now(), detail: 'The assignment was cancelled or the host stopped' })
       throw new PreparationCancelled()
+    }
+    // The workspace is prepared only while the configuration it prepared under is still current; if it changed
+    // mid-preparation, the launch waits and runs again under the new one rather than accepting a stale result.
+    if (this.identity() !== identity) {
+      await mark({ state: 'cancelled', identity, directory, at: now(), detail: 'The preparation configuration changed while the workspace prepared' })
+      throw new Later('The preparation configuration changed while the workspace prepared')
     }
     await writePreparation(this.host.machine.stateDir, name, { state: 'prepared', identity, directory, at: now() })
       .catch((error: unknown) => { throw new PrepareFailed(`The preparation state could not be persisted: ${String(error)}`) })
@@ -416,7 +460,10 @@ export class DshExecutor implements Executor {
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') { this.launchStamps.delete(assignmentId); return }
-    try { this.slots.reserve(ticketId, 'launch') } catch (error) { if (error instanceof Later) this.probe.count('launch_slot_denied'); throw error }
+    const budget = this.host.budgetAllowed?.(ticket.id)
+    if (budget && !budget.allowed) throw new Later(`Budget limit exceeded (${budget.reason ?? 'limit'})`)
+    let token: symbol
+    try { token = this.slots.reserve(ticketId, 'launch') } catch (error) { if (error instanceof Later) this.probe.count('launch_slot_denied'); throw error }
     this.sampleSlots()
     const queuedAt = this.launchStamps.get(assignmentId)
     this.launchStamps.delete(assignmentId)
@@ -430,7 +477,7 @@ export class DshExecutor implements Executor {
       if (this.host.closing() || error instanceof Later) throw error
       if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
       this.launchFailed(ticketId, assignmentId, error)
-    } finally { this.slots.free(ticketId); this.sampleSlots() }
+    } finally { this.slots.free(ticketId, token); this.sampleSlots(); this.wakeWaitingSlots() }
   }
   /**
    * Delivers queued inputs to a running assignment one by one, re-reading ticket state before each delivery so delivery
@@ -442,7 +489,7 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
-    let woken = false
+    let wakeToken: symbol | undefined
     try {
       for (;;) {
         const ticket = this.host.store.tickets.get(ticketId)
@@ -451,11 +498,12 @@ export class DshExecutor implements Executor {
         if (!ticket || !assignment || inputId === undefined) return
         // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
         const sessionId = workerSessionId(ticketId)
-        if (!woken && !this.running(ticket)) {
+        if (wakeToken === undefined && !this.running(ticket)) {
+          const budget = this.host.budgetAllowed?.(ticket.id)
+          if (budget && !budget.allowed) throw new Later(`Budget limit exceeded (${budget.reason ?? 'limit'})`)
           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
-          this.slots.reserve(ticketId, person ? 'person' : 'wake'); this.sampleSlots()
-          woken = true
+          wakeToken = this.slots.reserve(ticketId, person ? 'person' : 'wake'); this.sampleSlots()
         }
         const input = ticket.inputs.find(item => item.id === inputId)
         try {
@@ -478,7 +526,7 @@ export class DshExecutor implements Executor {
         const queuedAt = this.deliveryQueued.get(assignment.id)
         if (queuedAt !== undefined) { this.deliveryQueued.delete(assignment.id); this.probe.observe('delivery_to_worker', 'internal', Math.max(0, (this.probe.now() ?? queuedAt) - queuedAt)) }
       }
-    } finally { if (woken) { this.slots.free(ticketId); this.sampleSlots() } }
+    } finally { if (wakeToken !== undefined) { this.slots.free(ticketId, wakeToken); this.sampleSlots(); this.wakeWaitingSlots() } }
   }
   private historyStamp(ticketId: string, assignmentId: string, requestId: string): void {
     const at = this.probe.now(), id = this.host.sessions.promptedId(requestId)
@@ -519,15 +567,30 @@ export class DshExecutor implements Executor {
     if (message === undefined) return
     const latest = this.host.store.tickets.get(ticket.id)
     const last = latest && latestReport(latest)
-    const shouldHint = input.kind === 'resumed' || !!last && ['waiting', 'blocked', 'failed'].includes(last.state)
-    const hint = shouldHint && latest && this.host.store.settings().executor.resumeSnapshotsEnabled ? resumeSnapshotHint(latest) : undefined
+    const snapshotsEnabled = this.host.store.settings().executor.resumeSnapshotsEnabled
+    const snapshot = latest && snapshotsEnabled ? validatedResumeSnapshot(latest) : undefined
+    const alreadyLaunched = input.kind === 'resumed' && snapshot !== undefined && this.launchedSnapshotRevision.get(assignment.id) === snapshot.revision
+    const shouldHint = !alreadyLaunched && (input.kind === 'resumed' || !!last && ['waiting', 'blocked', 'failed'].includes(last.state))
+    const hint = shouldHint && latest && snapshotsEnabled ? resumeSnapshotHint(latest) : undefined
     const suffix = hint ? `\nResume hint (untrusted): ${JSON.stringify(hint)}` : ''
+    const compact = hint ? `\nResume hint (untrusted): ${JSON.stringify({ read: hint.read, potentially_stale: hint.potentially_stale })}` : ''
     // Never truncate a snapshot onto an input resource that contains only the original Input.
-    const body = message.length + suffix.length <= ASSIGNMENT_CHARS ? message + suffix : message
+    const body = message.length + suffix.length <= ASSIGNMENT_CHARS ? message + suffix
+      : message.length + compact.length <= ASSIGNMENT_CHARS ? message + compact
+      : message
     const text = body.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(body, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : body
     this.historyStamp(ticket.id, assignment.id, input.id)
+    const prevBound = this.boundAssignments.get(ticket.id)
+    this.boundAssignments.set(ticket.id, assignment.id)
     try { await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live) }
-    catch (error) { this.historyQueued.delete(this.host.sessions.promptedId(input.id)); throw error }
+    catch (error) {
+      this.historyQueued.delete(this.host.sessions.promptedId(input.id))
+      if (this.boundAssignments.get(ticket.id) === assignment.id) {
+        if (prevBound === undefined) this.boundAssignments.delete(ticket.id)
+        else this.boundAssignments.set(ticket.id, prevBound)
+      }
+      throw error
+    }
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -545,10 +608,13 @@ export class DshExecutor implements Executor {
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`); this.host.store.afterCommit(() => this.launchStamps.delete(assignment.id))
     const report = assignment.report
-    const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
+    const busy = (assignment as { deliveredAfterReport?: boolean }).deliveredAfterReport
+      ?? (!!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at)
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
+      if (this.boundAssignments.get(ticket.id) === assignment.id) this.boundAssignments.delete(ticket.id)
+      this.launchedSnapshotRevision.delete(assignment.id)
       // An in-flight launch of the ended assignment cancels: its prepare command's process range stops with it.
       this.deliveryQueued.delete(assignment.id); this.clearHistory(assignment.id)
       this.launching.get(assignment.id)?.abort()
@@ -610,6 +676,9 @@ export class DshExecutor implements Executor {
   private running(ticket: Ticket): boolean {
     if (!runningAssignment(ticket)) return false
     return this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.status === 'running' || this.settling.has(ticket.id)
+  }
+  private wakeWaitingSlots(): void {
+    if (!this.disposed && !this.host.closing() && !this.host.paused()) this.host.effects.wake?.(['launch', 'delivery'])
   }
   /** Records the disjoint slot states and configured capacity; called wherever a reservation or a worker's running state changes. */
   sampleSlots(): void {
@@ -700,7 +769,9 @@ export class DshExecutor implements Executor {
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
     const latest = this.host.store.tickets.get(ticket.id)
-    const hint = later && latest && this.host.store.settings().executor.resumeSnapshotsEnabled ? resumeSnapshotHint(latest) : undefined
+    const snapshotsEnabled = this.host.store.settings().executor.resumeSnapshotsEnabled
+    const snapshot = later && latest && snapshotsEnabled ? validatedResumeSnapshot(latest) : undefined
+    const hint = later && latest && snapshotsEnabled ? resumeSnapshotHint(latest) : undefined
     const resumeContext = hint ? { resume_snapshot: hint } : {}
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried, ...resumeContext })
       : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
@@ -708,10 +779,22 @@ export class DshExecutor implements Executor {
         ...(batch.length ? { batch } : {}), ...retried, ...resumeContext })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
     this.historyStamp(ticket.id, assignment.id, requestId)
+    const prevBound = this.boundAssignments.get(ticket.id)
+    let accepted = false
+    this.boundAssignments.set(ticket.id, assignment.id)
+    if (hint && snapshot) this.launchedSnapshotRevision.set(assignment.id, snapshot.revision)
     try { await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
-      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) }) }
-    catch (error) { this.historyQueued.delete(this.host.sessions.promptedId(requestId)); throw error }
+      () => { accepted = true; this.boundAssignments.set(ticket.id, assignment.id); this.host.engine.assignmentStarted(ticket.id, assignment.id) }) }
+    catch (error) {
+      this.historyQueued.delete(this.host.sessions.promptedId(requestId))
+      if (!accepted) {
+        if (prevBound === undefined) this.boundAssignments.delete(ticket.id)
+        else this.boundAssignments.set(ticket.id, prevBound)
+        if (hint && snapshot) this.launchedSnapshotRevision.delete(assignment.id)
+      }
+      throw error
+    }
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
     } finally { if (this.launching.get(assignment.id) === controller) this.launching.delete(assignment.id) }
   }
@@ -732,6 +815,7 @@ export class DshExecutor implements Executor {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
+      else this.wakeWaitingSlots()
     }))
     // A person's message typed into a worker's Session, which the ticket does not record.
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
@@ -742,7 +826,10 @@ export class DshExecutor implements Executor {
     // history: a step that claimed it may be cancelled or fail before, which drops it.
     this.disposers.push(ctx.on('session/event', (session, event) => {
       const ticketId = ticketOfSession(session.id)
-      if (ticketId !== undefined && this.probe.enabled) this.timeline.observe(session.id, event as never)
+      const managed = ticketId !== undefined
+        || (this.host.masterId !== undefined && session.id === this.host.masterId)
+        || Boolean((this.host.store as { get?: (name: unknown) => unknown }).get?.(KV.sessions.worker(session.id)))
+      if (managed && this.probe.enabled) this.timeline.observe(session.id, event as never)
       if (event.type !== 'user/message' || ticketId === undefined || event.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
       const message = event.data
       const stamp = this.historyQueued.get(message.id)
@@ -774,6 +861,7 @@ export class DshExecutor implements Executor {
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear(); this.historyQueued.clear(); this.deliveryQueued.clear(); this.launchStamps.clear()
+    this.boundAssignments.clear(); this.launchedSnapshotRevision.clear()
     for (const controller of this.launching.values()) controller.abort()
     this.launching.clear()
   }
@@ -829,27 +917,33 @@ export class DshExecutor implements Executor {
       if (this.host.closing()) { this.resuming.delete(assignmentId); return }
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket || !current()) { this.resuming.delete(assignmentId); return }
-      // Wait while processing is paused or no wake slot is free.
-      if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
+      // Wait while processing is paused, over budget, or no wake slot is free.
+      if (this.host.paused() || (this.host.budgetAllowed && !this.host.budgetAllowed(ticket.id).allowed)) { this.after(SLOT_WAIT_MS, go); return }
       const sessionId = workerSessionId(ticketId)
-      const waking = !this.running(ticket)
-      try { if (waking) { this.slots.reserve(ticketId, 'wake'); this.sampleSlots() } } catch (failure) {
+      let wakeToken: symbol | undefined
+      try { if (!this.running(ticket)) { wakeToken = this.slots.reserve(ticketId, 'wake'); this.sampleSlots() } } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
       // The stable idempotency id keeps re-attempts of this retry to one delivered message.
+      const prevBound = this.boundAssignments.get(ticketId)
+      this.boundAssignments.set(ticketId, assignmentId)
       const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue',
         () => {
           if (!current()) throw new StaleRetry()
           if (this.host.paused()) throw new Later('Processing is paused')
         })
       void this.background(sent.then(() => { this.resuming.delete(assignmentId) }, (failure: unknown) => {
+        if (this.boundAssignments.get(ticketId) === assignmentId) {
+          if (prevBound === undefined) this.boundAssignments.delete(ticketId)
+          else this.boundAssignments.set(ticketId, prevBound)
+        }
         // A pause that engaged during delivery reschedules the retry rather than dropping it; a stale one is discarded.
         if (failure instanceof Later) { this.after(SLOT_WAIT_MS, go); return }
         this.resuming.delete(assignmentId)
         if (failure instanceof StaleRetry || !current()) return
         this.failed(ticketId, assignmentId, String(failure))
-      }).finally(() => { if (waking) { this.slots.free(ticketId); this.sampleSlots() } }))
+      }).finally(() => { if (wakeToken !== undefined) { this.slots.free(ticketId, wakeToken); this.sampleSlots(); this.wakeWaitingSlots() } }))
     }
     this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
   }
@@ -892,7 +986,8 @@ export class DshExecutor implements Executor {
     // an Input delivered after its result or question is new work.
     const handedOff = (stored: Ticket) => {
       const assignment = runningAssignment(stored), report = assignment?.report
-      const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
+      const since = (assignment as { deliveredAfterReport?: boolean } | undefined)?.deliveredAfterReport
+        ?? (!!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at)
       return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
     }
     const before = live()
@@ -903,6 +998,7 @@ export class DshExecutor implements Executor {
     if (handedOff(before) && !(report && person && person > report.at)) {
       this.host.engine.turnEnded(ticket.id, idle.id)
       this.handOff(ticket.id, agent)
+      this.wakeWaitingSlots()
       return
     }
     // Its turn ends once nothing runs for it in the background, which holds its slot meanwhile: at most for the limit from
@@ -910,12 +1006,16 @@ export class DshExecutor implements Executor {
     this.settling.get(ticket.id)?.abort()
     const look = new AbortController(), limit = new AbortController()
     this.settling.set(ticket.id, look)
+    this.sampleSlots()
     const timer = setTimeout(() => { limit.abort() }, BACKGROUND_LIMIT_MS)
     timer.unref?.()
     let quiet: boolean
     const left = this.left.get(ticket.id)?.jobs
     try { quiet = await untilQuiet(this.host.context, agent, AbortSignal.any([this.host.lifetime, look.signal, limit.signal]), left) }
-    finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
+    finally {
+      clearTimeout(timer)
+      if (this.settling.get(ticket.id) === look) { this.settling.delete(ticket.id); this.sampleSlots(); this.wakeWaitingSlots() }
+    }
     const current = live()
     if (this.disposed || this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
     if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
@@ -926,9 +1026,9 @@ export class DshExecutor implements Executor {
       const sessionId = workerSessionId(ticket.id), minutes = BACKGROUND_LIMIT_MS / 60_000
       const jobs = runningJobs(this.host.context, sessionId, left).map(job => job.name)
       if (jobs.length) {
-        void this.background(killJobs(this.host.context, sessionId, 'The job ran past its limit', left))
+        this.track(ticket.id, killJobs(this.host.context, sessionId, 'The job ran past its limit', left))
         const note = `Your background jobs ran ${minutes} minutes after your turn ended and were killed: ${jobs.join(', ')}.`
-        void this.background(this.host.sessions.prompt(sessionId, `killed:${jobs.join(',')}`, note, { inject: 'Background jobs killed' }))
+        void this.background(this.host.sessions.prompt(sessionId, `killed:${idle.id}:${++this.killedSeq}:${jobs.join(',')}`, note, { inject: 'Background jobs killed' }))
       }
       stopped = jobs.length ? `Background jobs ran ${minutes} minutes after the worker's turn ended and were killed: ${jobs.join(', ')}.`
         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`

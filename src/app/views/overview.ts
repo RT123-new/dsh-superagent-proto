@@ -14,7 +14,9 @@ import { preview } from './text.ts'
 function unjudged(store: Store, since: string): { thread: Thread; decision: Decision }[] {
   const seen = new Set<string>()
   const queue = { store, owners: ownersOf(store) }
-  return store.read.decisionsOfKinds(['unavailable'], 200).filter(decision => decision.at >= since).flatMap(decision => {
+  const decisions = (store.read as { latestUnavailableDecisions?: (since: string) => Decision[] }).latestUnavailableDecisions?.(since)
+    ?? store.read.decisionsOfKinds(['unavailable'], 200)
+  return decisions.filter(decision => decision.at >= since).flatMap(decision => {
     if (seen.has(decision.threadKey)) return []
     seen.add(decision.threadKey)
     const thread = store.threads.get(decision.threadKey)
@@ -57,7 +59,7 @@ export function overview(host: ViewHost, health: HealthMap, policyVersionValue: 
     ...Object.entries(health).filter(([name, item]) => item.state === 'error' && !sourceParts.has(name) && !name.startsWith('sync:')
       && name !== 'evals')
       .map(([name, item]) => ({ kind: 'runtime-error' as const, name, detail: item.detail })),
-    ...evaluating.filter(thread => thread.evaluating!.deadline < now)
+    ...evaluating.filter(thread => !thread.evaluating!.pausedAt && !settings.paused && thread.evaluating!.deadline < now)
       .map(thread => ({ kind: 'eval-overdue' as const, thread: threadSummary(view, thread) })),
     ...unjudged(store, since).map(({ thread, decision }) => ({ kind: 'eval-unavailable' as const, decisionId: decision.id,
       thread: threadSummary(view, thread), reason: decision.reason, triggerId: decision.triggerIds[0] ?? '' })),

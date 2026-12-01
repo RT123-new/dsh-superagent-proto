@@ -409,6 +409,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
+| `src/app/events.ts` | Bounded in-memory `EventBus` publishing redacted state-change events with monotonic IDs and replay ring buffer for SSE clients |
+| `src/app/budget.ts` | Persistent SQLite token and USD spend accounting (`BudgetGuard`) and pre-flight budget limit checks across roles |
+| `src/sources/github-webhook.ts` | HMAC-SHA256-verified GitHub webhook receiver translating live repository events into domain Triggers and closes |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
@@ -552,6 +555,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/issue-17-disposal.spec.ts` | Disposed idle continuations and settlement abort, independently of slotwake. |
 
 | `tests/final-cross-scope-review.spec.ts` | Paused ordinary delivery and pre-create assignment cancellation guards. |
+| `tests/audit-core-fixes.spec.ts` | Core domain, policy, store, outbox, effects, and delivery hardening regressions. |
+| `tests/audit-executor-fixes.spec.ts` | Executor slots, tool attribution, session cleanup, assessment retry, and snapshot regressions. |
+| `tests/audit-sources-fixes.spec.ts` | Feishu/GitHub transport, process-group cleanup, setup environment, and settings regressions. |
+| `tests/audit-api-ui-fixes.spec.tsx` | HTTP API hardening, overview bounds, React workspace UI, CSS, and locale regressions. |
+| `tests/scalability-and-capabilities.spec.ts` | SQLite FTS5 trigram search, pushed-down pagination, retention pruning, bounded polling concurrency, slot wakeup, SSE EventBus, GitHub webhooks, BudgetGuard, bulk endpoints, and UI preview fixes. |
 
 ## Persistence
 

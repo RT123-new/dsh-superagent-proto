@@ -1205,9 +1205,31 @@
             "value": "#51"
           }
         }
+      },
+      {
+        "key": "github:53",
+        "source": "github",
+        "title": "Delivery checks and receipt persistence",
+        "stage": "subscribed",
+        "lastAt": "2026-11-24T10:30:00.000Z",
+        "createdAt": "2026-09-22T00:00:00Z",
+        "subscriptions": 1,
+        "tickets": [
+          {
+            "id": "t-checks",
+            "title": "Verify receipt persistence",
+            "state": "open"
+          }
+        ],
+        "pending": 0,
+        "facts": {
+          "number": {
+            "value": "#53"
+          }
+        }
       }
     ],
-    "total": 2,
+    "total": 3,
     "next_offset": null
   },
   "decisions": {
@@ -2128,6 +2150,89 @@
         "preview": "Please check this change and report the result.",
         "threads": [
           "github:51"
+        ],
+        "disposition": {
+          "queued": false,
+          "evaluating": false,
+          "delivered": false,
+          "fanout": [],
+          "handbacks": []
+        },
+        "actions": {
+          "requeue": false
+        }
+      }
+    ]
+  },
+  "threads/github:53": {
+    "key": "github:53",
+    "source": "github",
+    "title": "Delivery checks and receipt persistence",
+    "stage": "subscribed",
+    "lastAt": "2026-11-24T10:30:00.000Z",
+    "createdAt": "2026-09-22T00:00:00Z",
+    "subscriptions": 1,
+    "tickets": [
+      {
+        "id": "t-checks",
+        "title": "Verify receipt persistence",
+        "state": "open",
+        "actions": {
+          "retry": false,
+          "stop": true
+        },
+        "strength": "explicit",
+        "assignments": 1,
+        "inputs": 2,
+        "undelivered": 0,
+        "sessionId": "worker-checks",
+        "directory": "/w/t1",
+        "summary": "Running the delivery regression suite.",
+        "createdAt": "2026-11-24T10:20:00.000Z",
+        "updatedAt": "2026-11-24T10:30:00.000Z",
+        "threads": [
+          {
+            "key": "github:53",
+            "source": "github",
+            "title": "#53 Delivery checks",
+            "facts": {
+              "number": {
+                "value": "#53"
+              }
+            }
+          }
+        ],
+        "stage": "working"
+      }
+    ],
+    "pending": 0,
+    "facts": {
+      "number": {
+        "value": "#53"
+      }
+    },
+    "correlated": [],
+    "decisions": [],
+    "context": [],
+    "earlier": null,
+    "timeline": [
+      {
+        "id": "preview-message",
+        "source": "github",
+        "actor": {
+          "source": "feishu",
+          "id": "ou_alice",
+          "name": {
+            "zh": "Alice",
+            "en": "Alice"
+          }
+        },
+        "human": true,
+        "at": "2026-11-24T10:30:00.000Z",
+        "text": "Please check this change and report the result.",
+        "preview": "Please check this change and report the result.",
+        "threads": [
+          "github:53"
         ],
         "disposition": {
           "queued": false,

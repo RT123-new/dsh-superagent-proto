@@ -257,7 +257,15 @@ export function Modal({ open, onClose, title, closeLabel, description, footer, c
       else if (event.key === 'Tab' && dialog.current) trapTab(event, dialog.current)
     }
     document.addEventListener('keydown', onKeyDown)
-    return () => { document.removeEventListener('keydown', onKeyDown); opener?.focus() }
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      if (opener?.isConnected) { opener.focus(); return }
+      const fallback = document.querySelector<HTMLElement>('main, [role="tabpanel"], h1')
+      if (fallback) {
+        if (!fallback.hasAttribute('tabindex')) fallback.tabIndex = -1
+        fallback.focus({ preventScroll: true })
+      }
+    }
   }, [open])
   if (!open) return null
   return createPortal(<div className="dt-modal-root" role="presentation">

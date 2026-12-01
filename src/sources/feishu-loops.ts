@@ -1,23 +1,52 @@
 /** Feishu background loops: live event stream consumer, chat/topic history backfill, chat name refresh, and subscribed thread polling. */
 import { spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
-import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { threadKey, type Thread, type Trigger } from '../core/index.ts'
 import { feishuChatLink } from './feishu-channel.ts'
 import type { FeishuBot } from '../deployment.ts'
-import { validItems, type Tally } from '../infra/commands.ts'
+import { serverNotBeforeOf } from '../app/retry-policy.ts'
+import { terminateChild, validItems, type Tally } from '../infra/commands.ts'
 import { readFeishu, type FeishuRef } from './feishu-read.ts'
 import { feishuRef, feishuTime, feishuTrigger, HistoricalMessageSchema, historyEvent, HistoryPageSchema, SOURCE, topicEvent }
   from './feishu-trigger.ts'
 import { health, type SourceContext } from './host.ts'
 import { KV } from '../kv.ts'
-import { cursorAt, POLL_HORIZON_MS, polled, pollThreads as pollEach, reconcileDue, recoverySince } from './poll.ts'
+import { cursorAt, pause, POLL_HORIZON_MS, polled, pollThreads as pollEach, reconcileDue, recoverySince } from './poll.ts'
 export { reconcileDue, recoverySince } from './poll.ts'
 import type { FeishuConfig } from './feishu.ts'
 
-export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> =>
-  Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal)))
+interface Embargo { untilMs: number }
+const STDERR_LINE_LIMIT = 16 * 1024
+const MAX_SEEN_IDS = 5000
+
+const noteEmbargo = (embargo: Embargo, error: unknown): boolean => {
+  const notBefore = serverNotBeforeOf(error)
+  if (notBefore !== undefined && Number.isFinite(notBefore) && notBefore > Date.now()) {
+    embargo.untilMs = Math.max(embargo.untilMs, Math.min(notBefore, 8.64e15))
+    return true
+  }
+  return false
+}
+
+const sanitizeDiagnostic = (line: string): string =>
+  line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 500)
+
+async function sleepUntil(untilMs: number, signal: AbortSignal, keepWaiting: () => boolean, floorMs: () => number): Promise<void> {
+  let remaining = Math.max(0, untilMs - Date.now())
+  while (!signal.aborted && keepWaiting()) {
+    const floorRemaining = Math.max(0, floorMs() - Date.now())
+    const step = Math.max(remaining, floorRemaining)
+    if (step <= 0) break
+    const slice = Math.min(step, 5_000)
+    await pause(slice, signal)
+    remaining = Math.max(0, remaining - slice)
+  }
+}
+
+export const runFeishu = (ctx: SourceContext, signal: AbortSignal): Promise<unknown> => {
+  const embargo: Embargo = { untilMs: 0 }
+  return Promise.allSettled([watch, backfillLoop, chatNamesLoop].map(loop => loop(ctx, signal, embargo)))
+}
 const enabled = (ctx: SourceContext): FeishuConfig | undefined => ctx.config<FeishuConfig>(SOURCE)
 const bot = (ctx: SourceContext): FeishuBot => {
   const resolved = ctx.deployment.feishu
@@ -41,7 +70,7 @@ function available(ctx: SourceContext): boolean {
 }
 
 /** Runs the live event consumer only while the Source is enabled; disabling it stops the consumer within five seconds. */
-async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+async function watch(ctx: SourceContext, signal: AbortSignal, embargo: Embargo): Promise<void> {
   await ctx.ready
   // Setup restarts dsh-superagent once it resolves the bot; until then nothing runs.
   if (!available(ctx)) return
@@ -49,7 +78,12 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   while (!signal.aborted) {
     if (!enabled(ctx)) {
       ctx.report('feishu', health('paused', 'sourceOff'))
-      await delay(5000, undefined, { signal }).catch(() => {})
+      await pause(5000, signal)
+      continue
+    }
+    if (embargo.untilMs > Date.now()) {
+      ctx.report('feishu', { state: 'paused', detail: `Waiting for Feishu rate-limit embargo until ${new Date(embargo.untilMs).toISOString()}` })
+      await sleepUntil(embargo.untilMs, signal, () => !!enabled(ctx), () => embargo.untilMs)
       continue
     }
     const running = new AbortController()
@@ -58,11 +92,14 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
     signal.addEventListener('abort', stop, { once: true })
     const began = Date.now()
     try { await consume(ctx, running.signal) }
-    catch (error) { if (!running.signal.aborted) ctx.report('feishu', { state: 'error', detail: String(error) }) }
+    catch (error) {
+      noteEmbargo(embargo, error)
+      if (!running.signal.aborted) ctx.report('feishu', { state: 'error', detail: String(error) })
+    }
     finally { clearInterval(check); signal.removeEventListener('abort', stop) }
     if (running.signal.aborted) continue
     retry = consumerRetry(retry, Date.now() - began)
-    await delay(retry, undefined, { signal }).catch(() => {})
+    await sleepUntil(Date.now() + retry, signal, () => !!enabled(ctx), () => embargo.untilMs)
   }
 }
 /** Wait before restarting the event consumer: 1s after a run that stayed up for a minute, otherwise exponential backoff up to 60s. */
@@ -92,29 +129,52 @@ export async function* boundedEventLines(input: AsyncIterable<Buffer>, limit = 1
   if (oversized || used) yield oversized ? undefined : buffer.subarray(0, used).toString('utf8').replace(/\r$/, '')
 }
 async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  const child = spawn(bot(ctx).cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'],
-    { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
-      LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
-  const stderr = createInterface({ input: child.stderr })
-  let diagnostic = ''; let ready = false; let reportedError = false
-  let force: ReturnType<typeof setTimeout> | undefined
+  const child = spawn(bot(ctx).cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot'], {
+    detached: process.platform !== 'win32',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' },
+  })
+  let diagnostic = ''; let ready = false; let reportedError = false; let timedOut = false; let stopping = false
+  let cancelForce: (() => void) | undefined
   const stop = (): void => {
-    child.stdin.end(); child.kill('SIGTERM')
-    if (force === undefined && child.exitCode === null && child.signalCode === null) {
-      force = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') }, 2000)
-      force.unref()
-    }
+    if (stopping) return
+    stopping = true
+    child.stdin?.end()
+    cancelForce = terminateChild(child)
   }
   signal.addEventListener('abort', stop, { once: true })
-  const timeout = setTimeout(() => { diagnostic = 'Feishu event consumer did not become ready within 45 seconds'; stop() }, 45_000)
-  stderr.on('line', (line: string) => {
-    diagnostic = line.slice(0, 4000)
-    if (line.startsWith('[event] ready')) {
-      ready = true; clearTimeout(timeout)
-      // stdout/stderr are independent streams: readiness must not erase an error already observed in this run.
-      if (!reportedError) ctx.report('feishu', { state: 'ready', detail: 'Listening for bot events', at: new Date().toISOString() })
-    } else if (/WARN|drop|error/.test(line)) { reportedError = true; ctx.report('feishu', { state: 'error', detail: diagnostic }) }
-  })
+  const timeout = setTimeout(() => {
+    timedOut = true
+    diagnostic = 'Feishu event consumer did not become ready within 45 seconds'
+    stop()
+  }, 45_000)
+  const stderrLoop = (async () => {
+    try {
+      for await (const line of boundedEventLines(child.stderr, STDERR_LINE_LIMIT)) {
+        if (signal.aborted || timedOut) break
+        if (line === undefined) {
+          diagnostic = 'Feishu event consumer stderr line exceeded 16 KiB'
+          continue
+        }
+        const clean = sanitizeDiagnostic(line)
+        diagnostic = clean
+        if (line.startsWith('[event] ready')) {
+          ready = true; clearTimeout(timeout)
+          // stdout/stderr are independent streams: readiness must not erase frame/parse or fatal errors already observed in this run.
+          if (!reportedError) ctx.report('feishu', { state: 'ready', detail: 'Listening for bot events', at: new Date().toISOString() })
+        } else if (/drop|error/i.test(line)) {
+          reportedError = true
+          ctx.report('feishu', { state: 'error', detail: clean })
+        } else if (/WARN/.test(line)) {
+          ctx.report('feishu', { state: 'error', detail: clean })
+        }
+      }
+    } catch (error) {
+      if (!stopping && !signal.aborted) throw error
+    }
+  })()
+  // Avoid unhandled rejections if child.stderr is destroyed while stdout is still being awaited.
+  stderrLoop.catch(() => {})
   // Register lifecycle listeners before reading; the process can exit while persistence is pending.
   // Resolve with an error rather than reject early while the reader is still active.
   const closed = new Promise<Error | undefined>(resolve => {
@@ -124,26 +184,32 @@ async function consume(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   if (signal.aborted) stop()
   const reportFrameError = (detail: string) => { reportedError = true; ctx.report('feishu', { state: 'error', detail }) }
   try {
-    for await (const line of boundedEventLines(child.stdout)) {
-      if (signal.aborted) break
-      if (line === undefined) { reportFrameError('Feishu event exceeds 1 MiB'); continue }
-      let value: unknown
-      try { value = JSON.parse(line) } catch { reportFrameError('Invalid Feishu event JSON'); continue }
-      try {
-        const trigger = feishuTrigger(value, bot(ctx).botId, bot(ctx).appId)
-        if (!trigger || !enabled(ctx) || signal.aborted) continue
-        const chats = ctx.state.get(KV.feishu.chats) ?? {}
-        chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
-        ctx.state.set(KV.feishu.chats, chats)
-        await receive(ctx, trigger)
-      } catch (error) { reportFrameError(String(error)) }
+    try {
+      for await (const line of boundedEventLines(child.stdout)) {
+        if (signal.aborted) break
+        if (line === undefined) { reportFrameError('Feishu event exceeds 1 MiB'); continue }
+        let value: unknown
+        try { value = JSON.parse(line) } catch { reportFrameError('Invalid Feishu event JSON'); continue }
+        try {
+          const trigger = feishuTrigger(value, bot(ctx).botId, bot(ctx).appId)
+          if (!trigger || !enabled(ctx) || signal.aborted) continue
+          const chats = ctx.state.get(KV.feishu.chats) ?? {}
+          chats[String(trigger.meta.chatId)] = trigger.meta.direct === true
+          ctx.state.set(KV.feishu.chats, chats)
+          await receive(ctx, trigger)
+        } catch (error) { reportFrameError(String(error)) }
+      }
+    } catch (error) {
+      if (!stopping && !signal.aborted) throw error
     }
     const failure = await closed
     if (failure && !signal.aborted) throw failure
   } finally {
     clearTimeout(timeout); signal.removeEventListener('abort', stop)
     if (child.exitCode === null && child.signalCode === null) { stop(); await closed }
-    clearTimeout(force); stderr.close()
+    else { child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy() }
+    await stderrLoop.catch(() => {})
+    cancelForce?.()
   }
 }
 
@@ -157,25 +223,30 @@ export async function refreshChatNames(ctx: SourceContext, signal?: AbortSignal)
   return names
 }
 /** Rereads the chat list every minute independently of history backfill (whose rounds can take much longer), so newly joined chats appear within a minute. */
-async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+async function chatNamesLoop(ctx: SourceContext, signal: AbortSignal, embargo: Embargo): Promise<void> {
   await ctx.ready
   if (!available(ctx)) return
   while (!signal.aborted) {
-    if (enabled(ctx)) {
+    if (enabled(ctx) && embargo.untilMs <= Date.now()) {
       try { await refreshChatNames(ctx, signal) }
-      catch { /* Names are a display aid; the stored list stays until a later read succeeds. */ }
+      catch (error) { noteEmbargo(embargo, error) /* Names are a display aid; the stored list stays until a later read succeeds. */ }
     }
-    await delay(60_000, undefined, { signal }).catch(() => {})
+    await sleepUntil(Date.now() + 60_000, signal, () => true, () => enabled(ctx) ? embargo.untilMs : 0)
   }
 }
-async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+async function backfillLoop(ctx: SourceContext, signal: AbortSignal, embargo: Embargo): Promise<void> {
   await ctx.ready
   if (!available(ctx)) { ctx.report('history', health('paused', 'feishuBotMissing')); return }
   while (!signal.aborted) {
     const config = enabled(ctx)
     if (!config) {
       ctx.report('history', health('paused', 'sourceOff'))
-      await delay(60_000, undefined, { signal }).catch(() => {})
+      await pause(60_000, signal)
+      continue
+    }
+    if (embargo.untilMs > Date.now()) {
+      ctx.report('history', { state: 'paused', detail: `Waiting for Feishu rate-limit embargo until ${new Date(embargo.untilMs).toISOString()}` })
+      await sleepUntil(embargo.untilMs, signal, () => !!enabled(ctx), () => embargo.untilMs)
       continue
     }
     const seen = ctx.state.get(KV.feishu.chats) ?? {}
@@ -184,7 +255,7 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
     const errors: string[] = []
     const tally = { skipped: 0 }
     for (const [chatId, direct] of Object.entries(chats)) {
-      if (signal.aborted) break
+      if (signal.aborted || !enabled(ctx) || embargo.untilMs > Date.now()) break
       const started = new Date().toISOString()
       const cursorKey = KV.feishu.history(chatId)
       const since = ctx.state.get(cursorKey)
@@ -206,14 +277,27 @@ async function backfillLoop(ctx: SourceContext, signal: AbortSignal): Promise<vo
           ctx.state.set(cursorKey, cursorAt(started, (config.replaySeconds + 1) * 1000))
           if (reconcile) ctx.state.set(KV.feishu.reconcile(chatId), started)
         }
-      } catch (error) { if (!signal.aborted) errors.push(`${chatId}: ${String(error)}`) }
+      } catch (error) {
+        if (!signal.aborted) {
+          errors.push(`${chatId}: ${String(error)}`)
+          if (noteEmbargo(embargo, error)) break
+        }
+      }
     }
-    await pollThreads(ctx, signal, tally)
+    if (!signal.aborted && enabled(ctx) && embargo.untilMs <= Date.now()) {
+      try { await pollThreads(ctx, signal, tally, error => noteEmbargo(embargo, error)) }
+      catch (error) {
+        if (!signal.aborted) {
+          noteEmbargo(embargo, error)
+          errors.push(`threads: ${String(error)}`)
+        }
+      }
+    }
     const skipped = tally.skipped ? `; ${tally.skipped} unreadable messages skipped` : ''
-    if (!signal.aborted) ctx.report('history', errors.length
+    if (!signal.aborted && enabled(ctx)) ctx.report('history', errors.length
       ? { state: 'error', detail: errors.join('\n') }
       : { state: 'ready', detail: `Configured groups and known direct chats recovered${skipped}`, at: new Date().toISOString() })
-    await delay(60_000, undefined, { signal }).catch(() => {})
+    await sleepUntil(Date.now() + 60_000, signal, () => !!enabled(ctx), () => embargo.untilMs)
   }
 }
 /**
@@ -274,8 +358,9 @@ export function threadRef(ctx: SourceContext, thread: Thread): FeishuRef | undef
   return trigger ? feishuRef(trigger) : undefined
 }
 /** Polls subscribed Feishu threads within the polling horizon so replies missed by the live stream become triggers. */
-export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tally?: Tally): Promise<void> {
-  await pollEach(ctx, SOURCE, () => !!signal?.aborted, thread => pollThread(ctx, thread, signal, tally))
+export async function pollThreads(ctx: SourceContext, signal?: AbortSignal, tally?: Tally, onEmbargo?: (error: unknown) => boolean): Promise<void> {
+  await pollEach(ctx, SOURCE, () => !!signal?.aborted || !enabled(ctx), thread => pollThread(ctx, thread, signal, tally),
+    undefined, error => onEmbargo?.(error) ?? false)
 }
 async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSignal, tally?: Tally): Promise<void> {
   const ref = threadRef(ctx, thread)
@@ -286,20 +371,25 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
   const commands = ctx.commands.withSignal(signal)
   const pageSize = config.readPageSize
   const checkpoint = KV.feishu.seen(thread.key)
-  const known = new Set(ctx.state.get(checkpoint) ?? [])
+  const existing = ctx.state.get(checkpoint) ?? []
+  const known = new Set(existing)
   const initialized = ctx.state.get(KV.feishu.initialized(thread.key))
+  const root = thread.ref.id.slice(thread.ref.id.indexOf(':') + 1)
+  const pinned = new Set<string>([root, ref.messageId])
   if (!initialized) {
     // Mark root and parent messages as seen on first poll so historical context is not ingested as new triggers.
     for (const section of ['root', 'parent']) {
       const result = await readFeishu(commands, ref, `feishu/${ref.triggerId}/${section}`, pageSize)
-      if ('message' in result && result.message) known.add(result.message.message_id)
+      if ('message' in result && result.message) {
+        known.add(result.message.message_id)
+        pinned.add(result.message.message_id)
+      }
     }
-    ctx.state.set(checkpoint, [...known])
   }
   const direct = ctx.state.get(KV.feishu.chats)?.[ref.chatId] === true
   const since = Date.parse(thread.createdAt)
-  const root = thread.ref.id.slice(thread.ref.id.indexOf(':') + 1)
   let resource: string | null = `feishu/${ref.triggerId}/thread`
+  const observedNewestFirst: string[] = []
   while (resource) {
     if (signal?.aborted) return
     const result = await readFeishu(commands, ref, resource, pageSize, 'desc')
@@ -315,12 +405,22 @@ async function pollThread(ctx: SourceContext, thread: Thread, signal?: AbortSign
       const trigger = feishuTrigger(topicEvent(message, ref.chatId, direct, root), botId, appId)
       // Ignore messages older than the thread subscription on initial poll.
       if (!trigger || (!initialized && Date.parse(trigger.at) < since)) continue
-      await receive(ctx, trigger)
+      if (!ctx.triggers.get(trigger.id)) await receive(ctx, trigger)
     }
-    result.messages.forEach(message => known.add(message.message_id))
-    ctx.state.set(checkpoint, [...known])
+    for (const message of result.messages) {
+      if (!known.has(message.message_id)) {
+        known.add(message.message_id)
+        observedNewestFirst.push(message.message_id)
+      }
+    }
     if (initialized && encounteredKnown) break
     resource = result.next_resource
   }
-  ctx.state.set(KV.feishu.initialized(thread.key), true)
+  const retainedPinned = [...pinned].filter(id => known.has(id))
+  const nonPinned = [...new Set([...observedNewestFirst, ...existing])].filter(id => !pinned.has(id))
+  const retained = [...retainedPinned, ...nonPinned.slice(0, Math.max(0, MAX_SEEN_IDS - retainedPinned.length))]
+  ctx.atomic(() => {
+    ctx.state.set(checkpoint, retained)
+    ctx.state.set(KV.feishu.initialized(thread.key), true)
+  })
 }

@@ -61,7 +61,7 @@ export function Field({ label, hint, note,
       { id })}{note && <small>{note}</small>}
   </div>
 }
-function SwitchRow({ label, hint, checked,
+export function SwitchRow({ label, hint, checked,
   onChange }: { label: string; hint?: string | undefined; checked: boolean; onChange: (next: boolean) => void }) {
   return <div className="dt-switch-row">
     <div className="dt-field-head">{label}{hint && <InfoTip text={hint} />}</div><Switch checked={checked} onChange={onChange}
@@ -171,6 +171,7 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
 }) {
   const { t, notify } = usePanel()
   const [open, setOpen] = useState(false)
+  const fieldRef = useRef<HTMLDivElement>(null)
   const refresh = useAction(async () => {
     try {
       const added = await refreshLabels!()
@@ -183,6 +184,35 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
   const key = field.columns[0]!
   const savedKeys = new Set((Array.isArray(saved) ? saved as Row[] : []).map(row => row[key.key]))
   const choose = key.type === 'text' && key.choose && Object.keys(labels).length ? localized(t, key.choose) : ''
+  // Expand collapsed rows on submit if any row has an empty required or pattern-invalid cell.
+  const invalidRow = (row: Row) => field.columns.some(column => {
+    const cellValue = row[column.key] ?? ''
+    if (column === key && (savedKeys.has(cellValue) || (!choose && labels[cellValue]))) return false
+    if (column === key && choose) return !cellValue
+    if (column.type === 'select') return false
+    if (!column.optional && !cellValue.trim()) return true
+    if (column.pattern && cellValue && !new RegExp(`^(?:${column.pattern})$`).test(cellValue)) return true
+    return false
+  })
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
+  const openRef = useRef(open)
+  openRef.current = open
+  const invalidRowRef = useRef(invalidRow)
+  invalidRowRef.current = invalidRow
+  useEffect(() => {
+    const form = fieldRef.current?.closest('form')
+    if (!form) return
+    const onSubmit = (event: SubmitEvent) => {
+      if (rowsRef.current.length > ROWS_SHOWN && !openRef.current && rowsRef.current.some(row => invalidRowRef.current(row))) {
+        event.preventDefault()
+        setOpen(true)
+        requestAnimationFrame(() => { if (form.isConnected) form.reportValidity?.() })
+      }
+    }
+    form.addEventListener('submit', onSubmit, true)
+    return () => form.removeEventListener('submit', onSubmit, true)
+  }, [])
   // Exclude options already selected in another row.
   const choices = (id: string) => Object.entries(labels).filter(([option]) => option === id
     || !rows.some(other => other[key.key] === option)).sort(byName)
@@ -213,7 +243,7 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
       required={!column.optional} pattern={column.pattern} spellCheck={false} value={row[column.key] ?? ''}
         onChange={event => change(event.target.value)} />
   }
-  return <div className="dt-field">
+  return <div ref={fieldRef} className="dt-field">
     <div className="dt-subhead">
       <span className="dt-field-head">{label}{hint && <InfoTip text={hint} />}<span className="dt-count">{rows.length || ''}</span></span>
       <span className="dt-subhead-actions">

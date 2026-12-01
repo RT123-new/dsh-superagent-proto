@@ -18,7 +18,8 @@ export interface MetricsLike {
 
 /** Optional, failure-isolated handle that production code uses to record metrics; every method is a no-op without a collector and never throws. */
 export class Probe {
-  constructor(private readonly metrics: MetricsLike | undefined) {}
+  constructor(private readonly metrics: MetricsLike | undefined,
+    private readonly pricing?: Pricing | ((component: string) => Pricing | undefined)) {}
   now(): number | undefined { try { return this.metrics?.mono() } catch { this.count('metrics_error'); return undefined } }
   get enabled(): boolean { return this.metrics !== undefined }
   /** Run a collector call; never throws. */
@@ -50,5 +51,13 @@ export class Probe {
       else { p.setCapacity(capacity); for (const [state, n] of Object.entries(counts)) p.setCount(state, n) } // compatibility with older optional collectors
     })
   }
-  usage(component: string, usage: TokenUsage | undefined): void { this.safe(m => m.recordUsage(usage ?? {}, undefined, component)) }
+  usage(component: string, usage: TokenUsage | undefined, pricing?: Pricing): { costUsd: number | null } | undefined {
+    const resolved = pricing ?? (typeof this.pricing === 'function' ? this.pricing(component) : this.pricing)
+    let result: { costUsd: number | null } | undefined
+    this.safe(m => {
+      const recorded = m.recordUsage(usage ?? {}, resolved, component)
+      if (recorded && typeof recorded === 'object' && 'costUsd' in recorded) result = recorded as { costUsd: number | null }
+    })
+    return result
+  }
 }

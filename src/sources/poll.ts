@@ -20,24 +20,46 @@ export const reconcileDue = (last: string | undefined, started: string, interval
 /** The window a recovery round scans: ordinarily from the cursor; when reconciliation is due, from the wider horizon. */
 export const recoverySince = (cursor: string, started: string, reconcile: boolean, horizonSeconds: number): string =>
   reconcile ? new Date(Math.min(Date.parse(cursor), Date.parse(started) - horizonSeconds * 1000)).toISOString() : cursor
-/** Polls each subscribed Thread of `source` within the horizon independently; records failures on the Thread as `pollError` (unless `stopped()`) and clears `pollError` on success. */
+/** Polls each subscribed Thread of `source` within the horizon with slow-start bounded concurrency; halts immediately if a provider-wide embargo is raised. */
 export async function pollThreads(ctx: SourceContext, source: string, stopped: () => boolean, poll: (thread: Thread) => Promise<void>,
-  skip: (thread: Thread) => boolean = () => false, haltOnError: (error: unknown) => boolean = () => false): Promise<void> {
-  for (const thread of ctx.threads.subscribed(source)) {
-    if (stopped()) return
-    if (skip(thread) || !polled(ctx, thread)) continue
+  skip: (thread: Thread) => boolean = () => false, haltOnError: (error: unknown) => boolean = () => false, concurrency = 4): Promise<void> {
+  const eligible = ctx.threads.subscribed(source).filter(thread => !skip(thread) && polled(ctx, thread))
+  if (!eligible.length) return
+  let halted: unknown
+  let hasHalted = false
+  const pollOne = async (thread: Thread): Promise<void> => {
     try {
       await poll(thread)
       ctx.threads.patch(thread.key, { pollError: undefined })
     } catch (error) {
       if (stopped()) return
+      let patchError: unknown
+      let hasPatchError = false
       try { ctx.threads.patch(thread.key, { pollError: String(error) }) }
-      finally {
-        // A provider-wide limit must reach the caller even if saving its diagnostic fails.
-        if (haltOnError(error)) throw error
+      catch (e) { patchError = e; hasPatchError = true }
+      // A provider-wide limit must reach the caller even if saving its diagnostic fails.
+      if (haltOnError(error)) {
+        if (!hasHalted) { halted = error; hasHalted = true }
+        return
       }
+      if (hasPatchError) throw patchError
     }
   }
+  // Probe the first thread sequentially so an active provider embargo aborts before fanning out.
+  await pollOne(eligible[0]!)
+  if (hasHalted) throw halted
+  if (stopped() || eligible.length <= 1) return
+  let next = 1
+  const workerCount = Math.max(1, Math.min(Math.floor(concurrency), eligible.length - 1))
+  const run = async () => {
+    while (!stopped() && !hasHalted) {
+      const thread = eligible[next++]
+      if (!thread) return
+      await pollOne(thread)
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, run))
+  if (hasHalted) throw halted
 }
 /** Waits `ms` or until `signal` aborts using global `setTimeout` so test fake timers can drive polling loops. */
 export function pause(ms: number, signal: AbortSignal): Promise<void> {

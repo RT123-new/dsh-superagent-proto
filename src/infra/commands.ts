@@ -1,17 +1,62 @@
 /** Subprocess wrapper for running gh, lark-cli, and git commands under the deployment's configured accounts. */
-import { execFile } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
-import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
 import { Probe } from './metrics-probe.ts'
 import { TransportFailure } from './transport-failure.ts'
 
-const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
+const KILL_GRACE_MS = 2000
 /** Page-count ceiling for the page-wise fallback; exceeding it fails visibly instead of looping. */
 const MAX_PAGES = 1000
+
+/** Signals a child's process group (`-pid` on POSIX, falling back to `child.kill` on ESRCH or win32). */
+function signalChildGroup(child: ChildProcess, sig: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && child.pid) {
+    try {
+      process.kill(-child.pid, sig)
+      return
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+    }
+  }
+  try { child.kill(sig) } catch { /* process already exited */ }
+}
+
+function groupAlive(pid: number | undefined): boolean {
+  if (process.platform === 'win32' || !pid) return false
+  try { process.kill(-pid, 0); return true } catch { return false }
+}
+
+/**
+ * Terminates a child process group with SIGTERM, destroys its stdio streams so readers unblock immediately,
+ * and escalates to SIGKILL after 2s if the child or any descendant remains alive.
+ * Returns a cleanup callback to cancel the escalation timer once the process group has exited.
+ */
+export function terminateChild(child: ChildProcess): () => void {
+  const pid = child.pid
+  signalChildGroup(child, 'SIGTERM')
+  child.stdin?.destroy()
+  child.stdout?.destroy()
+  child.stderr?.destroy()
+  let force: ReturnType<typeof setTimeout> | undefined
+  if ((child.exitCode === null && child.signalCode === null) || groupAlive(pid)) {
+    force = setTimeout(() => {
+      if ((child.exitCode === null && child.signalCode === null) || groupAlive(pid)) {
+        signalChildGroup(child, 'SIGKILL')
+      }
+    }, KILL_GRACE_MS)
+    force.unref()
+  }
+  return () => {
+    if (force && !groupAlive(pid)) {
+      clearTimeout(force)
+      force = undefined
+    }
+  }
+}
 /**
  * Error thrown by Commands when a CLI invocation fails, capturing stderr diagnostics, API error codes, and exit status without echoing command arguments.
  * Source channels and pollers inspect its code to distinguish deleted conversations from retryable failures.
@@ -26,10 +71,11 @@ export class CliError extends Error {
   constructor(message: string, readonly code?: number, readonly exitCode?: number) { super(message) }
 }
 /** Splits `gh api --include` response-header blocks from the body (`--paginate` interleaves one per page); the LAST block's values describe the final response and stay raw for the typed transport parser. */
-function splitResponseHeaders(output: string): { status?: number; retryAfter?: string; body: string } {
+export function splitResponseHeaders(output: string): { status?: number; retryAfter?: string; headers: string; body: string } {
   const normalized = output.replace(/\r\n/g, '\n')
   let status: number | undefined
   let retryAfter: string | undefined
+  let headers = ''
   let body = ''
   // Structural scan, never a boundary regex: gh emits page bodies as single-line JSON, so every raw newline is
   // structural (header line end, the blank line ending a block, or a `--paginate --slurp` page joiner). A regex for
@@ -51,6 +97,7 @@ function splitResponseHeaders(output: string): { status?: number; retryAfter?: s
         break
       }
       const head = normalized.slice(position, end)
+      headers = head
       status = Number(/^HTTP\/\S+ (\d{3})\b/.exec(head)?.[1]) || status
       retryAfter = /^Retry-After:[ \t]*(.*?)[ \t]*$/im.exec(head)?.[1]
       position = end + 2
@@ -77,7 +124,7 @@ function splitResponseHeaders(output: string): { status?: number; retryAfter?: s
     body += '\n'
     position = next
   }
-  return { status, retryAfter, body }
+  return { status, retryAfter, headers, body }
 }
 /**
  * Reads the wire-stable retry metadata of a lark-cli typed stderr envelope (lark-cli 1.0.84+, errs/ERROR_CONTRACT.md:
@@ -182,12 +229,107 @@ export class Commands {
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.probe) : this }
+  private execCommand(program: string, args: string[], cwd?: string): Promise<string> {
+    if (this.signal.aborted) {
+      return Promise.reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }))
+    }
+    return new Promise((resolve, reject) => {
+      const child = spawn(program, args, {
+        cwd,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          ...this.environment,
+          GH_PROMPT_DISABLED: '1',
+          LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+          LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+        },
+      })
+      const maxBuffer = 16 * 1024 * 1024
+      const stdoutChunks: Buffer[] = []
+      const stderrChunks: Buffer[] = []
+      let stdoutBytes = 0
+      let stderrBytes = 0
+      let settled = false
+      let aborted = false
+      let timedOut = false
+      let oversized = false
+      let cancelForce: (() => void) | undefined
+      const kill = (): void => {
+        if (!cancelForce) cancelForce = terminateChild(child)
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        aborted = true
+        kill()
+      }
+      this.signal.addEventListener('abort', onAbort, { once: true })
+      const timeout = setTimeout(() => {
+        if (settled) return
+        timedOut = true
+        kill()
+      }, TIMEOUT_MS)
+      timeout.unref?.()
+      const finish = (fn: () => void): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timeout)
+        this.signal.removeEventListener('abort', onAbort)
+        cancelForce?.()
+        fn()
+      }
+      const checkOverflow = (bytes: number): boolean => {
+        if (bytes <= maxBuffer) return false
+        if (!oversized) {
+          oversized = true
+          kill()
+        }
+        return true
+      }
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (checkOverflow(stdoutBytes + chunk.length)) return
+        stdoutBytes += chunk.length
+        stdoutChunks.push(chunk)
+      })
+      child.stderr.on('data', (chunk: Buffer) => {
+        if (checkOverflow(stderrBytes + chunk.length)) return
+        stderrBytes += chunk.length
+        stderrChunks.push(chunk)
+      })
+      child.once('error', error => {
+        finish(() => reject(error))
+      })
+      child.once('close', (code, signal) => {
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+        const stderr = Buffer.concat(stderrChunks).toString('utf8')
+        finish(() => {
+          if (aborted) {
+            reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', stdout, stderr }))
+            return
+          }
+          if (oversized) {
+            reject(Object.assign(new Error('maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stdout, stderr }))
+            return
+          }
+          if (timedOut) {
+            reject(Object.assign(new Error('Command timed out'), { killed: true, signal: 'SIGTERM', code: null, stdout, stderr }))
+            return
+          }
+          if (code === 0 && signal === null) {
+            resolve(stdout)
+            return
+          }
+          reject(Object.assign(new Error('Command failed'), { code: code ?? undefined, signal, killed: false, stdout, stderr }))
+        })
+      })
+    })
+  }
   async run(program: string, args: string[], cwd?: string, transport?: { responseHeaders?: boolean; errorEnvelope?: boolean }): Promise<string> {
     // Whole subprocess latency: process start, network and the CLI's own work. Not pure API latency; the label never names the program or arguments.
     const stop = this.probe.timer('command_run', 'internal')
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+      const stdout = await this.execCommand(program, args, cwd)
       stop()
       return stdout
     } catch (error) {

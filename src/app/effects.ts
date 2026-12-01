@@ -142,26 +142,64 @@ export class Effects {
    * Never called automatically. A sticky `[attempt-unknown]` marker is kept, since the earlier attempt's outcome is still not known.
    * Returns false when the row does not exist or is not blocked. The alternative, dropping the row, is `cancel`.
    */
-  rearm(kind: EffectKind, key: string, acknowledgement?: { acknowledgeUnknownOutcome?: boolean; expectedGeneration?: number }): { rearmed: boolean; requiresAcknowledgement?: boolean } {
-    const row = this.store.db.prepare("SELECT error, generation FROM effect WHERE kind = ? AND key = ? AND error LIKE 'blocked:%'").get(kind, key) as { error: string; generation: number } | undefined
-    if (typeof row?.error !== 'string') return { rearmed: false }
-    // Refuse while an attempt is (or may be) in flight: rearming would drop its started marker and could run a concurrent duplicate.
-    if (hasMarker(row.error, ATTEMPT_STARTED) || [...this.tasks].some(task => task.kind === kind && task.key === key)) return { rearmed: false }
-    // A stale rearm request (issued against an older view of the row) must never modify a newer generation: when the
-    // caller supplies the generation it saw, the conditional update below matches it atomically.
-    if (acknowledgement?.expectedGeneration !== undefined && acknowledgement.expectedGeneration !== row.generation) return { rearmed: false }
-    const unknown = hasMarker(row.error, ATTEMPT_UNKNOWN)
-    // An unknown-outcome row may duplicate a remote send when retried: the operator must explicitly acknowledge that risk,
-    // and the server validates it here rather than trusting a client-side dialog.
-    if (unknown && acknowledgement?.acknowledgeUnknownOutcome !== true) return { rearmed: false, requiresAcknowledgement: true }
-    const error = unknown ? ATTEMPT_UNKNOWN : ''
-    // Conditional update on the exact blocked state (and generation when supplied) read above: a rearm cannot modify a
-    // row that changed since (a newer generation, a fresh block, or a row another path already rearmed).
-    const result = this.store.db.prepare('UPDATE effect SET error = ?, attempts = 0, due = ?, generation = generation + 1 WHERE kind = ? AND key = ? AND error = ? AND generation = ?')
-      .run(error, this.now(), kind, key, row.error, row.generation)
-    if (Number(result.changes) !== 1) return { rearmed: false }
-    this.kick()
-    return { rearmed: true }
+  rearm(kind: EffectKind, key: string, acknowledgement?: { acknowledgeUnknownOutcome?: boolean; acknowledgeExpiredWindow?: boolean; expectedGeneration?: number }): { rearmed: boolean; requiresAcknowledgement?: boolean } {
+    return this.store.atomic(() => {
+      const row = this.store.db.prepare("SELECT error, generation FROM effect WHERE kind = ? AND key = ? AND error LIKE 'blocked:%'").get(kind, key) as { error: string; generation: number } | undefined
+      if (typeof row?.error !== 'string') return { rearmed: false }
+      // Refuse while an attempt is (or may be) in flight: rearming would drop its started marker and could run a concurrent duplicate.
+      if (hasMarker(row.error, ATTEMPT_STARTED) || [...this.tasks].some(task => task.kind === kind && task.key === key)) return { rearmed: false }
+      // A stale rearm request (issued against an older view of the row) must never modify a newer generation: when the
+      // caller supplies the generation it saw, the conditional update below matches it atomically.
+      if (acknowledgement?.expectedGeneration !== undefined && acknowledgement.expectedGeneration !== row.generation) return { rearmed: false }
+      const unknown = hasMarker(row.error, ATTEMPT_UNKNOWN)
+      // An unknown-outcome row may duplicate a remote send when retried: the operator must explicitly acknowledge that risk,
+      // and the server validates it here rather than trusting a client-side dialog.
+      if (unknown && acknowledgement?.acknowledgeUnknownOutcome !== true) return { rearmed: false, requiresAcknowledgement: true }
+      const error = unknown ? ATTEMPT_UNKNOWN : ''
+      // Conditional update on the exact blocked state (and generation when supplied) read above: a rearm cannot modify a
+      // row that changed since (a newer generation, a fresh block, or a row another path already rearmed).
+      const result = this.store.db.prepare('UPDATE effect SET error = ?, attempts = 0, due = ?, generation = generation + 1 WHERE kind = ? AND key = ? AND error = ? AND generation = ?')
+        .run(error, this.now(), kind, key, row.error, row.generation)
+      if (Number(result.changes) !== 1) return { rearmed: false }
+      if (kind === 'reply' && acknowledgement?.acknowledgeUnknownOutcome === true && acknowledgement.acknowledgeExpiredWindow === true) {
+        this.store.receipts.acknowledgeUnknown(key)
+      }
+      this.store.afterCommit(() => { this.kick() })
+      return { rearmed: true }
+    })
+  }
+  /** Bulk operator recovery across blocked rows, preserving crash/unknown-outcome and in-flight safety guards per row. */
+  rearmAll(options?: {
+    kind?: EffectKind
+    errorClass?: string
+    acknowledgeUnknownOutcome?: boolean
+    acknowledgeExpiredWindow?: boolean
+  }): { rearmed: number; skippedUnknown: number; skippedInFlight: number } {
+    const clauses = ["error LIKE 'blocked:%'"]
+    const params: (string | number)[] = []
+    if (options?.kind) { clauses.push('kind = ?'); params.push(options.kind) }
+    if (options?.errorClass) { clauses.push('error LIKE ?'); params.push(`blocked:${options.errorClass}:%`) }
+    const rows = this.store.db.prepare(
+      `SELECT kind, key, error, generation FROM effect WHERE ${clauses.join(' AND ')} ORDER BY seq`,
+    ).all(...params) as Array<{ kind: EffectKind; key: string; error: string; generation: number }>
+    let rearmed = 0, skippedUnknown = 0, skippedInFlight = 0
+    for (const row of rows) {
+      if (hasMarker(row.error, ATTEMPT_STARTED) || [...this.tasks].some(t => t.kind === row.kind && t.key === row.key)) {
+        skippedInFlight++
+        continue
+      }
+      if (hasMarker(row.error, ATTEMPT_UNKNOWN) && options?.acknowledgeUnknownOutcome !== true) {
+        skippedUnknown++
+        continue
+      }
+      const res = this.rearm(row.kind, row.key, {
+        acknowledgeUnknownOutcome: options?.acknowledgeUnknownOutcome,
+        acknowledgeExpiredWindow: options?.acknowledgeExpiredWindow,
+        expectedGeneration: row.generation,
+      })
+      if (res.rearmed) rearmed++
+    }
+    return { rearmed, skippedUnknown, skippedInFlight }
   }
   /** Drops a queued row by kind and key; if it is already running, that attempt finishes normally. */
   cancel(kind: EffectKind, key: string): void {
@@ -176,6 +214,13 @@ export class Effects {
       .all(`%${ATTEMPT_STARTED}`, `%${ATTEMPT_UNKNOWN}`) as { kind: string; key: string; error: string }[]
     let interrupted = 0, parked = 0
     for (const row of rows) {
+      if (row.kind === 'reply') {
+        const receipt = this.store.receipts.get(row.key)
+        if (receipt && receipt.status !== 'pending') {
+          this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ? AND error = ?').run(row.kind, row.key, row.error)
+          continue
+        }
+      }
       const wasStarted = hasMarker(row.error, ATTEMPT_STARTED)
       const wasUnknown = hasMarker(row.error, ATTEMPT_UNKNOWN)
       if (!wasStarted && !wasUnknown) continue
@@ -214,6 +259,16 @@ export class Effects {
     if (this.scheduled) return
     this.scheduled = true
     queueMicrotask(() => { this.scheduled = false; this.dispatch() })
+  }
+  /** Wakes capacity-deferred (`attempts = 0`) effects of `kinds` immediately without shortening failure backoff delays. */
+  wake(kinds: readonly EffectKind[]): void {
+    if (!this.started || this.stopped || this.closing() || !kinds.length) return
+    const now = this.now()
+    const placeholders = kinds.map(() => '?').join(',')
+    const result = this.store.db.prepare(
+      `UPDATE effect SET due = ? WHERE kind IN (${placeholders}) AND attempts = 0 AND due > ? AND error NOT LIKE 'blocked:%' AND error NOT LIKE ?`,
+    ).run(now, ...kinds, now, `%${ATTEMPT_STARTED}`)
+    if (Number(result.changes) > 0) this.kick()
   }
   /** Resolves once no effect of `kind` (or of any kind) is running and none can start because none is due or `limit()` has no room. */
   async idle(kind?: EffectKind): Promise<void> {
@@ -278,15 +333,16 @@ export class Effects {
     const keep = (text: string): string => unknownBefore ? withMarker(text, ATTEMPT_UNKNOWN) : text
     const own = 'kind = ? AND key = ? AND seq = ? AND generation = ?', ownRow = [kind, row.key, row.seq, row.generation] as const
     if (!failure) this.store.db.prepare(`DELETE FROM effect WHERE ${own}`).run(...ownRow)
-    // Leave running rows untouched on shutdown so they retry on the next start.
-    else if (this.stopped) return
     else if (failure.error instanceof Later) {
-      // `Later` means nothing was sent: drop only the in-flight marker, keep a sticky unknown one.
+      // `Later` means nothing was sent: drop only the in-flight marker, keep a sticky unknown one (even during drain).
       this.store.db.prepare(`UPDATE effect SET due = ?, error = ? WHERE ${own}`).run(this.now() + handler.retry[0], row.error, ...ownRow)
     } else if (failure.error instanceof SendNotAttempted && !failure.error.permanent && failure.error.cause === undefined) {
-      // Proven not attempted for a LOCAL reason (liveness, validation): same treatment as Later.
+      // Proven not attempted for a LOCAL reason (liveness, validation): same treatment as Later (even during drain).
       this.store.db.prepare(`UPDATE effect SET due = ?, error = ? WHERE ${own}`).run(this.now() + handler.retry[0], row.error, ...ownRow)
-    } else if (failure.error instanceof SendNotAttempted && !failure.error.permanent) {
+    }
+    // Leave running rows untouched on shutdown so they retry on the next start.
+    else if (this.stopped) return
+    else if (failure.error instanceof SendNotAttempted && !failure.error.permanent) {
       // Proven not attempted against the PROVIDER (a pre-send read failed): the original cause keeps its policy -
       // unauthorised parks visibly, a typed rate-limit embargo floors the next attempt - while no remote attempt
       // marker is written and no POST occurs. A retry DOES advance the retry counter and persist a bounded classified

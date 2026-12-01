@@ -57,7 +57,9 @@ it('executes actual Source/Engine/SQLite subscriptions with identical latency/ra
       summaries.push({profile,c,baselineP95:percentileOf(b,.95),variantP95:percentileOf(v,.95),
         ...pairedBootstrap(b,v,rng(7),10000,'p95'),exploratoryFiveRoundPairs:true,eventsPerRound:N,actualSourceExecution:true,virtualTime:true})
     }
-    writeFileSync('reports/evidence/stage-d-10-12/actual-pool-raw.json',JSON.stringify(rows,null,2))
-    writeFileSync('reports/evidence/stage-d-10-12/actual-pool-summary.json',JSON.stringify(summaries,null,2))
+    if (process.env.DSH_WRITE_EVIDENCE === '1') {
+      writeFileSync('reports/evidence/stage-d-10-12/actual-pool-raw.json',JSON.stringify(rows,null,2))
+      writeFileSync('reports/evidence/stage-d-10-12/actual-pool-summary.json',JSON.stringify(summaries,null,2))
+    }
   }finally{vi.useRealTimers()}
 },120000)

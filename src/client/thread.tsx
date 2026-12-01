@@ -1,5 +1,5 @@
 /** Thread detail page: Trigger timeline with gap-free pagination, Decisions, subscribed Tickets, and correlated Threads. */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type ThreadPageView, type TriggerRow } from './api.ts'
 import { Button, DisclosureRow, Icon, Tag } from './controls.tsx'
 import { decisionMark } from './marks.ts'
@@ -72,36 +72,62 @@ const PAGE = 50
 function useThreadTimeline(key: string, target: string | undefined) {
   const { call, notify } = usePanel()
   const [older, setOlder] = useState<Older>()
+  const attempted = useRef(new Set<string>())
   const { data: newest, error, reload } = usePoll(() => call('GET threads/:key', { key, query: { limit: PAGE } }), [key])
+  const newestRef = useRef(newest)
+  newestRef.current = newest
+  const olderRef = useRef(older)
+  olderRef.current = older
   const data = newest && mergeTimeline(newest, older)
   const read = (id: string) => !!newest?.timeline.some(item => item.id === id) || !!older?.triggers.some(item => item.id === id)
-  const missing = !!target && !!newest && !read(target)
+  const targetKey = target ? `${key}\0${target}` : ''
+  const missing = !!target && !!newest && !read(target) && !attempted.current.has(targetKey)
   useEffect(() => {
     if (!missing) return
     let active = true
     call('GET threads/:key', { key, query: { limit: PAGE, around: target } }).then(page => {
-      if (active) setOlder({ triggers: page.timeline, cursor: page.earlier })
-    }, (failure: unknown) => { if (active) notify(errorText(failure)) })
+      if (!active) return
+      attempted.current.add(targetKey)
+      if (!page.timeline.length) return
+      setOlder(prev => prev
+        ? {
+            triggers: byTime([...prev.triggers, ...page.timeline]),
+            cursor: prev.cursor === null || page.earlier === null ? null
+              : prev.cursor < page.earlier ? prev.cursor : page.earlier,
+          }
+        : { triggers: page.timeline, cursor: page.earlier })
+    }, (failure: unknown) => {
+      if (active) { attempted.current.add(targetKey); notify(errorText(failure)) }
+    })
     return () => { active = false }
-  }, [missing, call, key, target, notify])
+  }, [missing, call, key, target, targetKey, notify])
   const gap = !!newest && gapBetween(newest, older)
   useEffect(() => {
-    if (!gap || !newest || !older) return
+    if (!gap || !newestRef.current || !olderRef.current) return
     let active = true
     const fill = async () => {
-      let run = newest.timeline, cursor = newest.earlier
-      while (cursor !== null && !overlaps(run, older.triggers)) {
+      const latest = newestRef.current!
+      const prior = olderRef.current!
+      let run = latest.timeline, cursor = latest.earlier
+      while (cursor !== null && !overlaps(run, prior.triggers)) {
         const page = await call('GET threads/:key', { key, query: { limit: PAGE, before: cursor } })
+        if (!active) return
         run = [...page.timeline, ...run]; cursor = page.earlier
       }
-      if (active) setOlder({ triggers: byTime([...older.triggers, ...run]), cursor: overlaps(run, older.triggers) ? older.cursor : cursor })
+      if (active) {
+        setOlder(prev => {
+          if (!prev) return prev
+          const triggers = byTime([...prev.triggers, ...run])
+          return { triggers, cursor: overlaps(run, prev.triggers) ? prev.cursor : cursor }
+        })
+      }
     }
     fill().catch((failure: unknown) => { if (active) notify(errorText(failure)) })
     return () => { active = false }
-  }, [gap, newest, older, call, key, notify])
+  }, [gap, call, key, notify])
   const earlier = useAction(async (shown: ThreadPageView) => {
     const page = await call('GET threads/:key', { key, query: { limit: PAGE, before: shown.earlier! } })
-    setOlder({ triggers: [...page.timeline, ...shown.timeline], cursor: page.earlier })
+    setOlder(prev => ({ triggers: byTime([...page.timeline, ...(prev?.triggers ?? shown.timeline)]), cursor: page.earlier }))
   })
   return { data, error, reload, earlier }
 }

@@ -1,6 +1,6 @@
 /** Read-only Store queries for views, tools, and Source polling. */
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { Decision, Thread, Trigger } from '../core/index.ts'
+import type { Decision, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { Dropped, Receipt, TimelinePlace } from './store.ts'
 
 export function storeReads(db: DatabaseSync) {
@@ -37,7 +37,7 @@ export function storeReads(db: DatabaseSync) {
     return { judged: Number(row?.judged ?? 0), accepted: Number(row?.accepted ?? 0) }
   },
   triggers: (options: { source?: string; filtered?: boolean }, offset = 0, limit = 50): { items: Trigger[]; more: boolean } => {
-    const where = [...(options.source ? ["json_extract(t.value, '$.source') = ?"] : []), ...(options.filtered ? ["json_extract(d.value, '$.filtered') IS NOT NULL"] : [])]
+    const where = [...(options.source ? ['t.source = ?'] : []), ...(options.filtered ? ['d.filtered = 1'] : [])]
     const rows = db.prepare(`SELECT t.value FROM trigger t LEFT JOIN disposition d ON d.id = t.id ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY t.at DESC LIMIT ? OFFSET ?`).all(...(options.source ? [options.source] : []), limit + 1, offset)
     return { items: rows.slice(0, limit).map(row => JSON.parse(String(row.value)) as Trigger), more: rows.length > limit }
   },
@@ -63,20 +63,63 @@ export function storeReads(db: DatabaseSync) {
     return row ? JSON.parse(String(row.value)) as Trigger : undefined
   },
   search: (query: string, limit = 20): Trigger[] => {
+    if (query.length >= 3) {
+      const phrase = `"${query.replaceAll('"', '""')}"`
+      const prefix = `${query.replace(/[\\%_]/g, match => `\\${match}`)}%`
+      return values<Trigger>(
+        `SELECT value FROM trigger WHERE id = ? OR message_id = ? OR json_extract(value, '$.url') LIKE ? ESCAPE '\\'
+          OR id IN (SELECT id FROM trigger_fts WHERE trigger_fts MATCH ?) ORDER BY at DESC LIMIT ?`,
+        query, query, prefix, phrase, limit,
+      )
+    }
     const pattern = `%${query.replace(/[\\%_]/g, match => `\\${match}`)}%`
-    return db.prepare("SELECT value FROM trigger WHERE id = ? OR json_extract(value, '$.url') LIKE ? ESCAPE '\\' OR json_extract(value, '$.meta.messageId') = ? OR json_extract(value, '$.text') LIKE ? ESCAPE '\\' ORDER BY at DESC LIMIT ?").all(query, `${query.replace(/[\\%_]/g, match => `\\${match}`)}%`, query, pattern, limit).map(row => JSON.parse(String(row.value)) as Trigger)
+    return db.prepare("SELECT value FROM trigger WHERE id = ? OR json_extract(value, '$.url') LIKE ? ESCAPE '\\' OR message_id = ? OR json_extract(value, '$.text') LIKE ? ESCAPE '\\' ORDER BY at DESC LIMIT ?").all(query, `${query.replace(/[\\%_]/g, match => `\\${match}`)}%`, query, pattern, limit).map(row => JSON.parse(String(row.value)) as Trigger)
+  },
+  endedTicketsPage: (offset: number, limit: number): { items: Ticket[]; total: number } => {
+    const total = Number(db.prepare('SELECT COUNT(*) AS n FROM ticket WHERE ended = 1').get()?.n ?? 0)
+    const items = values<Ticket>('SELECT value FROM ticket WHERE ended = 1 ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?', limit, offset)
+    return { items, total }
+  },
+  threadsPage: (options: { since?: string }, offset: number, limit: number): { items: Thread[]; total: number } => {
+    const where = options.since ? 'WHERE last_at >= ?' : ''
+    const params = options.since ? [options.since] : []
+    const total = Number(db.prepare(`SELECT COUNT(*) AS n FROM thread ${where}`).get(...params)?.n ?? 0)
+    const items = values<Thread>(`SELECT value FROM thread ${where} ORDER BY last_at DESC, rowid DESC LIMIT ? OFFSET ?`, ...params, limit, offset)
+    return { items, total }
+  },
+  searchTicketsByTitle: (query: string, limit = 10): Ticket[] => {
+    if (query.length >= 3) {
+      const phrase = `"${query.replaceAll('"', '""')}"`
+      return values<Ticket>('SELECT t.value FROM ticket t WHERE t.id IN (SELECT id FROM ticket_fts WHERE ticket_fts MATCH ?) ORDER BY t.updated_at DESC, t.rowid DESC LIMIT ?', phrase, limit)
+    }
+    const pattern = `%${query.replace(/[\\%_]/g, match => `\\${match}`)}%`
+    return values<Ticket>("SELECT value FROM ticket WHERE lower(value ->> '$.title') LIKE lower(?) ESCAPE '\\' ORDER BY updated_at DESC, rowid DESC LIMIT ?", pattern, limit)
+  },
+  dismissAllUnavailable: (since?: string): number => {
+    const at = new Date().toISOString()
+    const where = since ? "AND d.at >= ?" : ''
+    const params = since ? [JSON.stringify({ dismissed: at }), since] : [JSON.stringify({ dismissed: at })]
+    return Number(db.prepare(`UPDATE decision AS d SET value = json_patch(value, ?) WHERE json_valid(d.value) AND d.kind = 'unavailable' AND d.dismissed IS NULL ${where}`).run(...params).changes)
   },
   recentDecisions: (offset = 0, limit = 50): Decision[] => db.prepare('SELECT value FROM decision ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Decision),
   /** Decisions matching `kinds` whose triggers arrived at or after `since`, aligned with `flow` window counts. */
   decisions: (options: { kinds: string[]; since: string }, offset: number, limit: number): { items: Decision[]; more: boolean } => {
     const where = [...(options.kinds.length ? [`json_extract(d.value, '$.kind') IN (${options.kinds.map(() => '?').join(',')})`] : []),
-      ...(options.since ? ["EXISTS (SELECT 1 FROM json_each(json_extract(d.value, '$.triggerIds')) j JOIN trigger t ON t.id = j.value WHERE t.at >= ?)"] : [])]
+      ...(options.since ? ["EXISTS (SELECT 1 FROM decision_trigger l JOIN trigger t ON t.id = l.trigger WHERE l.decision = d.id AND t.at >= ?)"] : [])]
     const rows = db.prepare(`SELECT d.value FROM decision d ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY d.rowid DESC LIMIT ? OFFSET ?`)
       .all(...options.kinds, ...(options.since ? [options.since] : []), limit + 1, offset)
     return { items: rows.slice(0, limit).map(row => JSON.parse(String(row.value)) as Decision), more: rows.length > limit }
   },
   /** Newest decisions of the given kinds, for surfaces that must surface rare outcomes among many ignores. */
   decisionsOfKinds: (kinds: string[], limit = 30): Decision[] => db.prepare(`SELECT value FROM decision WHERE json_extract(value, '$.kind') IN (${kinds.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT ?`).all(...kinds, limit).map(row => JSON.parse(String(row.value)) as Decision),
+  /** Newest-first latest decision per thread when it is an undismissed `unavailable` decision at or after `since`. */
+  latestUnavailableDecisions: (since: string): Decision[] => values<Decision>(
+    `SELECT d.value FROM decision d
+     WHERE d.kind = 'unavailable' AND d.dismissed IS NULL AND d.at >= ?
+       AND NOT EXISTS (SELECT 1 FROM decision d2 WHERE d2.thread = d.thread AND d2.rowid > d.rowid)
+     ORDER BY d.rowid DESC`,
+    since,
+  ),
   /** Messages whose `reply` effect failed, with consecutive failure count and last error, oldest first. */
   failingReplies: (): (Receipt & { attempts: number; error: string })[] => db.prepare(`SELECT o.value, e.attempts, e.error FROM effect e
     JOIN outbox o ON o.id = e.key WHERE e.kind = 'reply' AND e.attempts > 0 ORDER BY e.seq`).all()

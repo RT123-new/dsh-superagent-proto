@@ -30,14 +30,24 @@ function deliveryId(message: UserMessage): string | undefined {
  */
 export class AgentDelivery {
   private readonly seen = new WeakMap<Session, Seen>()
-  constructor(private readonly ctx: Context) {
+  private readonly sessionIds = new WeakMap<Session, string>()
+  constructor(
+    private readonly ctx: Context,
+    private readonly ledger?: { has(session: string, id: string): boolean; record(session: string, id: string): void; clear?(session: string): void },
+  ) {
     ctx.on('session/event', (session, event) => {
       if (event.type !== 'user/message') return
       const id = deliveryId(event.data)
-      if (id) this.seen.get(session)?.ids.add(id)
+      if (!id) return
+      this.seen.get(session)?.ids.add(id)
+      const sessionId = (session as { id?: string; header?: { id?: string } }).id
+        ?? (session as { header?: { id?: string } }).header?.id
+        ?? this.sessionIds.get(session)
+      if (sessionId) this.ledger?.record(sessionId, id)
     })
   }
   private async history(agent: Agent): Promise<Seen> {
+    this.sessionIds.set(agent.session, agent.id)
     let seen = this.seen.get(agent.session)
     if (!seen) { seen = { ids: new Set() }; this.seen.set(agent.session, seen) }
     const state = seen
@@ -60,6 +70,7 @@ export class AgentDelivery {
   }
   async holds(agent: Agent, requestId: string): Promise<boolean> {
     const id = messageId(requestId)
+    if (this.ledger?.has(agent.id, id)) return true
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
   }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
@@ -71,18 +82,19 @@ export class AgentDelivery {
     if (this.ctx.agents.get(agent.id) !== agent) throw new Error('Delivery target was disposed')
     authorize?.()
     const id = messageId(requestId)
+    const held = seen.ids.has(id) || (this.ledger?.has(agent.id, id) ?? false)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
-    if (!seen.ids.has(id) && !pending) {
+    if (!held && !pending) {
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
-      if (typeof mode === 'object') { agent.inject(message); seen.ids.add(id) }
+      if (typeof mode === 'object') { agent.inject(message); seen.ids.add(id); this.ledger?.record(agent.id, id) }
       else if (mode === 'steer') agent.steer(message)
       else agent.followup(message)
     }
     // A message already pending in an idle agent's inbox (restored from the log after a restart) would otherwise never wake it: the claim above is skipped,
     // and the agent stays parked until some other message arrives. Re-queue it through the waking path (final review, phase 2.2).
-    else if (pending && !seen.ids.has(id) && typeof mode !== 'object' && agent.status === 'idle') {
+    else if (pending && !held && typeof mode !== 'object' && agent.status === 'idle') {
       const queued = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(message => deliveryId(message) === id)
       if (queued && agent.inbox.remove(id)) { if (mode === 'steer') agent.steer(queued); else agent.followup(queued) }
     }

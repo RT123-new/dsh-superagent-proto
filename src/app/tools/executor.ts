@@ -22,6 +22,19 @@ export interface ExecutorToolsHost {
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
   sendReplies(): Promise<void>
+  /** Active assignment ID bound to `ticketId`'s current worker turn in `DshExecutor`, when wired. */
+  boundAssignment?(ticketId: string): string | undefined
+}
+
+/** Verifies the ticket is live, has a running assignment, and matches the turn's bound assignment ID when tracked. */
+function activeAssignment(host: ExecutorToolsHost, ticketId: string): { ticket: Ticket; assignmentId: string } {
+  const current = host.store.tickets.get(ticketId)
+  if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+  const assignmentId = runningAssignment(current)?.id
+  if (!assignmentId) throw new Error('No assignment is running; this action was not recorded')
+  const bound = host.boundAssignment?.(ticketId)
+  if (bound !== undefined && bound !== assignmentId) throw new Error('Assignment replaced; this turn is no longer active')
+  return { ticket: current, assignmentId }
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -38,16 +51,16 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         max_lines: z.number().int().min(1).max(MAX_SLICE_LINES).default(160),
       }).strict(),
       execute: async (args, signal) => {
-        const current = host.store.tickets.get(ticketId)
-        const assignmentId = current && liveTicket(current) ? runningAssignment(current)?.id : undefined
-        if (!assignmentId) throw new Error('Ticket is not currently assigned')
-        const directory = current?.execution?.directory
+        signal?.throwIfAborted()
+        const { ticket: current, assignmentId } = activeAssignment(host, ticketId)
+        const directory = current.execution?.directory
         const slice = await readWorkspaceSlice(directory, args.path, args.start_line, args.max_lines, signal)
         // The asynchronous read may have overlapped cancellation or replacement.
         signal?.throwIfAborted()
-        const latest = host.store.tickets.get(ticketId)
-        if (!latest || !liveTicket(latest) || runningAssignment(latest)?.id !== assignmentId
-          || latest.execution?.directory !== directory) throw new Error('Assignment replaced or ticket ended; file slice discarded')
+        const latest = activeAssignment(host, ticketId)
+        if (latest.assignmentId !== assignmentId || latest.ticket.execution?.directory !== directory) {
+          throw new Error('Assignment replaced or ticket ended; file slice discarded')
+        }
         host.probe?.count('worker_slice_reads')
         host.probe?.count('worker_slice_bytes', slice.returned_bytes)
         return slice
@@ -60,7 +73,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         trigger_id: z.string(),
         text: AcknowledgementSchema.describe(`At most ${IM_WORDS} words; Markdown is supported.`),
       }).strict(),
-      execute: async args => {
+      execute: async (args, signal) => {
+        signal?.throwIfAborted()
+        activeAssignment(host, ticketId)
         const reply = host.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: args.trigger_id, text: args.text })
         if (reply.status !== 'sent') await host.sendReplies()
         return { trigger_id: args.trigger_id, acknowledgement: host.store.replyStatus(reply.id)!, reused: reply.reused }
@@ -73,7 +88,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         thread: z.string().min(1).describe('The thread key, which trigger/<id> of one of its messages shows as thread, such as feishu:<chat>:<root> or github:<number>.'),
         reason: z.string().trim().min(1).max(300).describe('One sentence on why the thread is not about this ticket.'),
       }).strict(),
-      execute: async args => { host.engine.markUnrelated(ticketId, args.thread, args.reason); return { removed: true, thread: args.thread } },
+      execute: async (args, signal) => {
+        signal?.throwIfAborted()
+        activeAssignment(host, ticketId)
+        host.engine.markUnrelated(ticketId, args.thread, args.reason)
+        return { removed: true, thread: args.thread }
+      },
     }),
     tool({
       name: 'orchestrator_thread_follow',
@@ -82,7 +102,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         thread: z.string().describe('Thread key, such as github:<number>.'),
         reason: z.string().trim().min(1).max(300).describe('How it relates, in one sentence.'),
       }).strict(),
-      execute: async args => host.store.atomic(() => {
+      execute: async (args, signal) => host.store.atomic(() => {
+        signal?.throwIfAborted()
+        activeAssignment(host, ticketId)
         const at = args.thread.indexOf(':')
         if (at < 1 || at === args.thread.length - 1) throw new Error('A thread key is <source>:<id>, such as github:<number>')
         const followed = host.engine.followForContext(ticketId, { source: args.thread.slice(0, at), id: args.thread.slice(at + 1) })
@@ -97,7 +119,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         trigger_id: z.string().min(1),
         reason: z.string().trim().min(1).max(300).describe('One sentence on what it asks for beyond this ticket.'),
       }).strict(),
-      execute: async args => ({ trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }),
+      execute: async (args, signal) => {
+        signal?.throwIfAborted()
+        activeAssignment(host, ticketId)
+        return { trigger_id: args.trigger_id, queued: host.engine.handback(ticketId, args.trigger_id, args.reason) }
+      },
     }),
     tool({
       name: 'orchestrator_report',
@@ -113,18 +139,14 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       }).strict(),
       execute: async (args, signal) => {
         signal?.throwIfAborted()
-        const current = host.store.tickets.get(ticketId)
-        if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         // The PR lookup awaits: a report started by one assignment must not land on the one that replaced it meanwhile.
-        const assignmentId = runningAssignment(current)?.id
-        // A pending assignment has no worker turn yet, so a report made then comes from the one it replaced.
-        if (!assignmentId) throw new Error('No assignment is running; this report was not recorded')
+        const { assignmentId } = activeAssignment(host, ticketId)
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           signal?.throwIfAborted()
-          const now = host.store.tickets.get(ticketId)
-          if (!now || !liveTicket(now) || runningAssignment(now)?.id !== assignmentId) throw new Error('Assignment replaced or ticket ended; this report was not recorded')
+          const { ticket: now, assignmentId: currentAssignmentId } = activeAssignment(host, ticketId)
+          if (currentAssignmentId !== assignmentId) throw new Error('Assignment replaced or ticket ended; this report was not recorded')
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
           const snapshotEnabled = host.store.settings().executor.resumeSnapshotsEnabled

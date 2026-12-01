@@ -1,5 +1,5 @@
 /** Execution status view (active Tickets and pause control) and Execution settings group (Executor capacity and workspace environment). */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { TICKET_FILTERS, type BlockedEffect, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
@@ -7,7 +7,7 @@ import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
-import { ConfigHistory, Field, Fields, ModelField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
+import { ConfigHistory, Field, Fields, ModelField, SwitchRow, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { localized } from './text.ts'
 import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
@@ -16,7 +16,8 @@ export function ExecutionStatus({ filter: current, state, reload }: {
 }) {
   const { t, call, navigate, notify } = usePanel()
   const [limit, setLimit] = useState(20)
-  const { data, error, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit } }), [current, limit])
+  const { data, error, stale, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit } }),
+    [current, limit], { resetKey: current })
   // The first page of blocked effects polls fresh; older pages are appended on demand so a long
   // blocked history never arrives or renders in one unbounded response.
   const blocked = usePoll(() => call('GET effects/blocked', { query: { limit: 200 } }), [])
@@ -26,6 +27,10 @@ export function ExecutionStatus({ filter: current, state, reload }: {
   const olderCount = useRef(0)
   olderCount.current = olderBlocked.length
   const [olderCursor, setOlderCursor] = useState<string | undefined>()
+  const [olderExhausted, setOlderExhausted] = useState(false)
+  useEffect(() => {
+    if (olderExhausted && !olderBlocked.length && !blocked.data?.nextCursor) setOlderExhausted(false)
+  }, [olderExhausted, olderBlocked.length, blocked.data?.nextCursor])
   // The polled first page is fresher than appended pages: when a rearm shifts the boundary, the same row can sit in
   // both - keep the first-page copy and drop the stale duplicate.
   const seenBlocked = new Set<string>()
@@ -33,7 +38,7 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     const id = `${item.kind}:${item.key}`
     return !seenBlocked.has(id) && !!seenBlocked.add(id)
   })
-  const blockedNext = olderBlocked.length ? olderCursor : blocked.data?.nextCursor
+  const blockedNext = olderExhausted ? undefined : olderBlocked.length ? olderCursor : blocked.data?.nextCursor
   const [blockedPage, setBlockedPage] = useState<{ loading?: boolean; error?: Error }>({})
   const blockedPageBusy = useRef(false)                                                 // synchronous guard: same-tick clicks see one load
   const moreBlocked = async () => {
@@ -44,6 +49,7 @@ export function ExecutionStatus({ filter: current, state, reload }: {
       const page = await call('GET effects/blocked', { query: { limit: 200, cursor: Number(blockedNext) } })
       setOlderBlocked(rows => [...rows, ...page.items])
       setOlderCursor(page.nextCursor)
+      setOlderExhausted(!page.nextCursor)
       olderPages.current += 1
       setBlockedPage({})
     } catch (failure) {
@@ -70,7 +76,10 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     // Merge against the live collection: a page that settled while the refetch ran is newer than this extent - keep
     // it and its cursor instead of regressing to the snapshot taken at refetch start.
     setOlderBlocked(rows => [...fresh, ...rows.slice(wanted * 200)])
-    if (olderPages.current === pagesAtStart) setOlderCursor(cursor)
+    if (olderPages.current === pagesAtStart) {
+      setOlderCursor(cursor)
+      setOlderExhausted(wanted > 0 && !cursor)
+    }
     await blocked.reload()
   }
   const { paused, load: { maxWorkers } } = state
@@ -117,7 +126,7 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     {data && (data.items.length ? <ul className="dt-list">{data.items.map(ticket => ticket.stage === 'person'
       ? <TicketLine key={ticket.id} ticket={ticket} question
         onChanged={reloadTickets} /> : <TicketLine key={ticket.id} ticket={ticket} />)}</ul> : <Hint>{t('none')}</Hint>)}
-    {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 20)} />}
+    {data?.next_offset != null && !stale && <LoadMore onMore={() => setLimit(limit + 20)} />}
   </>
 }
 
@@ -171,10 +180,8 @@ export function ExecutionSettings() {
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />
           </Field>
-          <Field label={t('resumeSnapshotsTitle')} hint={t('resumeSnapshotsHint')}>
-            <Input type="checkbox" checked={value.resumeSnapshotsEnabled} onChange={event =>
-              edit({ resumeSnapshotsEnabled: event.target.checked })} />
-          </Field>
+          <SwitchRow label={t('resumeSnapshotsTitle')} hint={t('resumeSnapshotsHint')} checked={value.resumeSnapshotsEnabled}
+            onChange={resumeSnapshotsEnabled => edit({ resumeSnapshotsEnabled })} />
         </div>
         <div className="dt-form dt-block">
           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>

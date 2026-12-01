@@ -31,7 +31,10 @@ function SourceCard({ source }: { source: SourceView }) {
     refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
     onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
   const advanced = source.fields.filter(spec => spec.advanced)
-  return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
+  return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => {
+    if (event.defaultPrevented) return
+    void draft.submit(event)
+  }}>
     <Fields disabled={draft.busy}>
       <div className="dt-card-head">
         <div className="dt-row-main">
