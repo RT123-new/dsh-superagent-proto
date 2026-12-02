@@ -9,7 +9,7 @@ import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, SwitchRow, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { localized } from './text.ts'
-import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
+import { ConfirmButton, Hint, KeyValues, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
 export function ExecutionStatus({ filter: current, state, reload }: {
   filter: TicketFilter; state: StateView; reload: () => Promise<void>
@@ -39,6 +39,8 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     return !seenBlocked.has(id) && !!seenBlocked.add(id)
   })
   const blockedNext = olderExhausted ? undefined : olderBlocked.length ? olderCursor : blocked.data?.nextCursor
+  const [expiredAck, setExpiredAck] = useState<Record<string, boolean>>({})
+  const eligibleBlocked = blockedItems.filter(item => !item.attemptUnknown)
   const [blockedPage, setBlockedPage] = useState<{ loading?: boolean; error?: Error }>({})
   const blockedPageBusy = useRef(false)                                                 // synchronous guard: same-tick clicks see one load
   const moreBlocked = async () => {
@@ -111,15 +113,55 @@ export function ExecutionStatus({ filter: current, state, reload }: {
       // The blocked list failed while the rest of the view is healthy: surface the targeted failure instead of silently hiding the section.
       ? <p className="dt-error" role="alert">{blocked.error.message}</p>
       : null}
-    {blockedItems.length ? <section className="dt-blocked-effects"><h3>{t('blockedEffectsTitle')} <span className="dt-count">{blocked.data?.count ?? blockedItems.length}</span></h3>
+    {blockedItems.length ? <section className="dt-blocked-effects"><div className="dt-subhead"><h3>{t('blockedEffectsTitle')} <span className="dt-count">{blocked.data?.count ?? blockedItems.length}</span></h3>
+      {eligibleBlocked.length > 0 && <ConfirmButton variant="outline" icon="refresh" label={t('rearmEligible')} title={t('rearmEligibleTitle')}
+        message={t('rearmEligibleConfirm', { count: eligibleBlocked.length })}
+        onConfirm={async () => {
+          const result = await call('POST effects/rearm-all', { body: {} })
+          notify(t('rearmEligibleDone', { rearmed: result.rearmed, skipped: result.skippedUnknown + result.skippedInFlight }))
+          await reloadBlockedPages()
+        }} />}
+    </div>
       {blocked.error ? <Hint>{t('blockedEffectsStale', { error: blocked.error.message })}</Hint> : null}<ul className="dt-list">
-      {blockedItems.map(item => <li key={`${item.kind}:${item.key}`} className="dt-row dt-att dt-att-error"><div className="dt-row-main">
-        <div className="dt-att-what dt-mono">{t('blockedEffectLine', { kind: item.kind, key: item.key, class: item.class, attempts: item.attempts })}</div>
-        {item.attemptUnknown && <Hint>{t('blockedEffectUnknown')}</Hint>}
-        <div className="dt-row-meta dt-row-buttons"><ConfirmButton variant="outline" icon="refresh" label={t('rearmEffect')} title={t('rearmEffect')}
-          message={item.attemptUnknown ? `${t('rearmEffectConfirm')} ${t('blockedEffectUnknown')}` : t('rearmEffectConfirm')}
-          onConfirm={async () => { const result = await call('POST effects/:kind/rearm', { kind: item.kind, body: { key: item.key, expectedGeneration: item.generation, ...(item.attemptUnknown ? { acknowledgeUnknownOutcome: true } : {}) } }); if (result.rearmed) { setOlderBlocked(rows => rows.filter(row => !(row.kind === item.kind && row.key === item.key))); await blocked.reload() } else { notify(t('rearmEffectRefused')); await reloadBlockedPages() } }} /></div>
-      </div></li>)}</ul>
+      {blockedItems.map(item => {
+        const rowKey = `${item.kind}:${item.key}`
+        const ackExpired = !!expiredAck[rowKey]
+        return <li key={rowKey} className="dt-row dt-att dt-att-error"><div className="dt-row-main">
+          <div className="dt-att-what dt-mono">{t('blockedEffectLine', { kind: item.kind, key: item.key, class: item.class, attempts: item.attempts })}</div>
+          {item.attemptUnknown && <Hint>{t('blockedEffectUnknown')}</Hint>}
+          {item.expiredWindow && <>
+            <Hint>{t('blockedEffectExpiredWindow')}</Hint>
+            <label className="dt-checkbox">
+              <input type="checkbox" checked={ackExpired} onChange={event => setExpiredAck(prev => ({ ...prev, [rowKey]: event.target.checked }))} />
+              <span>{t('rearmExpiredWindowAck')}</span>
+            </label>
+          </>}
+          <div className="dt-row-meta dt-row-buttons"><ConfirmButton variant="outline" icon="refresh" label={t('rearmEffect')} title={t('rearmEffect')}
+            disabled={!!item.expiredWindow && !ackExpired}
+            message={item.expiredWindow
+              ? `${t('rearmEffectConfirm')} ${t('blockedEffectExpiredWindow')}`
+              : item.attemptUnknown ? `${t('rearmEffectConfirm')} ${t('blockedEffectUnknown')}` : t('rearmEffectConfirm')}
+            onConfirm={async () => {
+              const result = await call('POST effects/:kind/rearm', {
+                kind: item.kind,
+                body: {
+                  key: item.key,
+                  expectedGeneration: item.generation,
+                  ...(item.attemptUnknown ? { acknowledgeUnknownOutcome: true } : {}),
+                  ...(item.expiredWindow && ackExpired ? { acknowledgeExpiredWindow: true } : {}),
+                },
+              })
+              if (result.rearmed) {
+                setOlderBlocked(rows => rows.filter(row => !(row.kind === item.kind && row.key === item.key)))
+                setExpiredAck(prev => { const next = { ...prev }; delete next[rowKey]; return next })
+                await blocked.reload()
+              } else {
+                notify(t('rearmEffectRefused'))
+                await reloadBlockedPages()
+              }
+            }} /></div>
+        </div></li>
+      })}</ul>
       {blockedPage.error ? <p className="dt-error" role="alert">{blockedPage.error.message}</p> : null}
       {blockedNext && <LoadMore onMore={moreBlocked} busy={blockedPage.loading} />}</section> : null}
     <LoadState error={error} loading={!data} />
@@ -153,13 +195,34 @@ function EnvironmentVariables({ groups, sources,
   </DisclosureRow>
 }
 export function ExecutionSettings() {
-  const { t } = usePanel()
+  const { t, call } = usePanel()
   const { blocks, environment, sources } = useSettings().settings
+  const budget = usePoll(() => call('GET budget'), [])
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
-  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
+  const saved = {
+    ...executor,
+    maxWorkers: String(executor.maxWorkers),
+    blockedCommands: executor.blockedCommands.join(' '),
+    dailyTokenLimit: executor.dailyTokenLimit != null ? String(executor.dailyTokenLimit) : '',
+    dailyCostUsdLimit: executor.dailyCostUsdLimit != null ? String(executor.dailyCostUsdLimit) : '',
+    perTicketTokenLimit: executor.perTicketTokenLimit != null ? String(executor.perTicketTokenLimit) : '',
+  }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+    value => {
+      const { dailyTokenLimit, dailyCostUsdLimit, perTicketTokenLimit, ...rest } = value
+      const parsedDailyTokens = numberOf(dailyTokenLimit)
+      const parsedDailyCost = numberOf(dailyCostUsdLimit)
+      const parsedTicketTokens = numberOf(perTicketTokenLimit)
+      return {
+        ...rest,
+        maxWorkers: numberOf(value.maxWorkers),
+        blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
+        ...(parsedDailyTokens !== null ? { dailyTokenLimit: parsedDailyTokens } : {}),
+        ...(parsedDailyCost !== null ? { dailyCostUsdLimit: parsedDailyCost } : {}),
+        ...(parsedTicketTokens !== null ? { perTicketTokenLimit: parsedTicketTokens } : {}),
+      }
+    })
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -182,6 +245,36 @@ export function ExecutionSettings() {
           </Field>
           <SwitchRow label={t('resumeSnapshotsTitle')} hint={t('resumeSnapshotsHint')} checked={value.resumeSnapshotsEnabled}
             onChange={resumeSnapshotsEnabled => edit({ resumeSnapshotsEnabled })} />
+        </div>
+        <div className="dt-form dt-block">
+          <h2 className="dt-block-title">{t('budgetSectionTitle')}<InfoTip text={t('budgetSectionIntro')} /></h2>
+          {budget.data && <>
+            <KeyValues rows={[
+              [t('budgetTodayLabel'), t('budgetSpendLine', {
+                tokens: budget.data.today.tokens.toLocaleString(),
+                cost: budget.data.today.costUsd.toFixed(4),
+                calls: budget.data.today.calls,
+              })],
+              [t('budgetAllTimeLabel'), t('budgetSpendLine', {
+                tokens: budget.data.allTime.tokens.toLocaleString(),
+                cost: budget.data.allTime.costUsd.toFixed(4),
+                calls: budget.data.allTime.calls,
+              })],
+            ]} />
+            {(budget.data.exceeded.dailyTokens || budget.data.exceeded.dailyCost) && <p className="dt-error" role="status">{t('budgetExceededHint')}</p>}
+          </>}
+          <Field label={t('dailyTokenLimitLabel')} hint={t('dailyTokenLimitHint')}>
+            <Input type="number" min={1} step={1} placeholder={t('budgetLimitUnlimited')} value={value.dailyTokenLimit}
+              onChange={event => edit({ dailyTokenLimit: event.target.value })} />
+          </Field>
+          <Field label={t('dailyCostUsdLimitLabel')} hint={t('dailyCostUsdLimitHint')}>
+            <Input type="number" min={0.0001} step="any" placeholder={t('budgetLimitUnlimited')} value={value.dailyCostUsdLimit}
+              onChange={event => edit({ dailyCostUsdLimit: event.target.value })} />
+          </Field>
+          <Field label={t('perTicketTokenLimitLabel')} hint={t('perTicketTokenLimitHint')}>
+            <Input type="number" min={1} step={1} placeholder={t('budgetLimitUnlimited')} value={value.perTicketTokenLimit}
+              onChange={event => edit({ perTicketTokenLimit: event.target.value })} />
+          </Field>
         </div>
         <div className="dt-form dt-block">
           <h2 className="dt-block-title">{t('term.environment')}<InfoTip text={t('environmentIntro')} /></h2>

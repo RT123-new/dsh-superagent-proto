@@ -72,10 +72,11 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
 }
 
 export function OverviewPage() {
-  const { t, call, navigate } = usePanel()
+  const { t, call, navigate, notify } = usePanel()
   const { setup } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
   if (!data) return <LoadState error={error} loading />
+  const unavailable = data.problems.filter(problem => problem.kind === 'eval-unavailable')
   const stat = (label: string, value: ReactNode, route?: Route) => <div className="dt-stat">
     <dt className="dt-stat-label">{label}</dt>
     <dd className="dt-stat-value">{route ? <button type="button" className="dt-textlink" onClick={() => navigate(route)}>{value}</button>
@@ -94,7 +95,14 @@ export function OverviewPage() {
               <Hint>{t('needsYouNone')}</Hint><Hint>{t('overviewEmptyHint')}</Hint>
             </div></div>}
         </Section>
-        {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}>
+        {data.problems.length > 0 && <Section title={t('problems')} count={data.problems.length}
+          action={unavailable.length >= 2 ? <ConfirmButton variant="outline" icon="dismiss" label={t('dismissAllUnavailable')}
+            title={t('dismissAllUnavailableTitle')} message={t('dismissAllUnavailableConfirm', { count: unavailable.length })}
+            onConfirm={async () => {
+              const result = await call('POST decisions/dismiss-all', { body: { window: '24h' } })
+              notify(t('dismissAllUnavailableDone', { count: result.dismissed }))
+              await reload()
+            }} /> : undefined}>
           <ul className="dt-list dt-cards">{data.problems.map(problem => <ProblemLine key={problemKey(problem)} problem={problem}
             onChanged={reload} />)}</ul>
         </Section>}

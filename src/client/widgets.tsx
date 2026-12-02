@@ -72,8 +72,8 @@ export function ClampText({ text }: { text: string }) {
   </>
 }
 
-export function ConfirmButton({ label, title, message, onConfirm, variant = 'ghost', icon }: {
-  label: string; title: string; message: string; onConfirm: () => Promise<unknown>; variant?: 'ghost' | 'outline'; icon?: IconName
+export function ConfirmButton({ label, title, message, onConfirm, variant = 'ghost', icon, disabled = false }: {
+  label: string; title: string; message: string; onConfirm: () => Promise<unknown>; variant?: 'ghost' | 'outline'; icon?: IconName; disabled?: boolean
 }) {
   const { t } = usePanel()
   // Freeze the approval target at the moment the operator opens the dialog: a background refresh must not retarget
@@ -82,7 +82,7 @@ export function ConfirmButton({ label, title, message, onConfirm, variant = 'gho
   const confirm = useAction(armed?.execute ?? onConfirm)
   const close = () => { if (!confirm.busy) setArmed(null) }
   return <>
-    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} disabled={confirm.busy} onClick={() => setArmed({ title, message, execute: onConfirm })}>{label}</Button>
+    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} disabled={disabled || confirm.busy} onClick={() => setArmed({ title, message, execute: onConfirm })}>{label}</Button>
     <Modal open={armed !== null} onClose={close} title={armed?.title ?? title} closeLabel={t('close')} description={armed?.message ?? message} closeDisabled={confirm.busy}
       footer={<>
         <Button variant="ghost" disabled={confirm.busy} onClick={close}>{t('cancel')}</Button>

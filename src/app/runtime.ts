@@ -37,6 +37,7 @@ import { registerHttp, type HttpHost } from './http.ts'
 import { EventBus } from './events.ts'
 import { BudgetGuard } from './budget.ts'
 import { GithubWebhookIntake } from '../sources/github-webhook.ts'
+import { FeishuWebhookIntake } from '../sources/feishu-webhook.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -82,6 +83,7 @@ export class Runtime extends Service implements SourceHost {
   readonly events: EventBus
   readonly budget: BudgetGuard
   readonly webhook: GithubWebhookIntake
+  readonly feishuWebhook: FeishuWebhookIntake
   readonly ready: Promise<void>
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
@@ -144,7 +146,7 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
-      this.settings = new Settings({ executorChanged: () => this.executor.sampleSlots(), store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
+      this.settings = new Settings({ executorChanged: () => { this.executor.sampleSlots(); budget.refreshHealth() }, store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, masterId, probe, sessions, closing: () => this.closing(), paused: () => this.paused(),
@@ -192,12 +194,38 @@ export class Runtime extends Service implements SourceHost {
         login: () => setup.configured() ? setup.deployment.github.login : undefined,
         receive: trigger => passes.receive(trigger),
         threadClosed: (ref, outcome, at) => { engine.threadClosed(ref, outcome, at) },
+        state: { get: k => store.get(k), set: (k, v) => { store.set(k, v) } },
+        openTickets: () => store.tickets.open(),
+        bindPullRequest: (ticketId, ref, own = true, meta) => {
+          store.atomic(() => {
+            engine.bindThread(ticketId, ref, own)
+            if (meta) store.threads.patchMeta(`github:${meta.number}`, meta)
+          })
+        },
+        describeThread: (threadKeyVal, patch) => { store.threads.describe(threadKeyVal, patch) },
+        onAccepted: () => { passes.request() },
+      })
+      this.feishuWebhook = new FeishuWebhookIntake({
+        enabled: () => store.settings().sources.feishu?.enabled === true,
+        verificationToken: () => {
+          const config = store.settings().sources.feishu?.config as { webhookVerificationToken?: string } | undefined
+          return config?.webhookVerificationToken || process.env.DSH_FEISHU_WEBHOOK_VERIFICATION_TOKEN
+        },
+        encryptKey: () => {
+          const config = store.settings().sources.feishu?.config as { webhookEncryptKey?: string } | undefined
+          return config?.webhookEncryptKey || process.env.DSH_FEISHU_WEBHOOK_ENCRYPT_KEY
+        },
+        bot: () => setup.configured() && setup.deployment.feishu
+          ? { botId: setup.deployment.feishu.botId, appId: setup.deployment.feishu.appId }
+          : undefined,
+        receive: trigger => passes.receive(trigger),
+        state: { get: k => store.get(k), set: (k, v) => { store.set(k, v) } },
         onAccepted: () => { passes.request() },
       })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, probe,
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, budget, probe,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         boundAssignment: ticketId => executor.boundAssignment(ticketId),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
@@ -267,9 +295,10 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, effects, health, machine, masterId, ready, sourceLinks, setup, passes, events, budget, webhook } = this
+    const { store, sources, prompts, sessions, settings, engine, executor, effects, health, machine, masterId, ready, sourceLinks, setup, passes, events, budget, webhook, feishuWebhook } = this
     return { store, sources, prompts, sessions, settings, engine, executor, effects, health, machine, masterId, ready, sourceLinks, events, budget,
       githubWebhook: (headers, rawBody) => webhook.handle(headers, rawBody),
+      feishuWebhook: (headers, rawBody) => feishuWebhook.handle(headers, rawBody),
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),

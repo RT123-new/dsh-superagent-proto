@@ -29,6 +29,8 @@ const FeishuConfigSchema = FeishuBotSchema.extend({
     .default([]),
   directMessages: z.boolean().default(true),
   otherChats: z.enum(['none', 'mentions']).default('none'),
+  webhookVerificationToken: z.string().trim().max(256).optional(),
+  webhookEncryptKey: z.string().trim().max(256).optional(),
 }).strict()
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>
 export const feishuKind: SourceKind<FeishuConfig> = {
@@ -52,6 +54,10 @@ export const feishuKind: SourceKind<FeishuConfig> = {
     { key: 'readPageSize', type: 'number', advanced: true, min: 1, max: 50, label: { zh: '每页消息数', en: 'Messages per page' }, hint: { zh: '智能体读取线程和群历史时，每页的消息数。', en: 'Messages per page when agents read Threads and chat history.' } },
     { key: 'linkTimeoutMs', type: 'number', advanced: true, min: 1, max: 90000, label: { zh: '原消息链接的查询时限 / 毫秒', en: 'Original message link time limit / ms' },
       hint: { zh: '查询原消息链接最多等待的时间；超时后智能体改为直接读取原消息。', en: 'How long to wait for an original message\'s link; after that, agents read the message itself.' } },
+    { key: 'webhookVerificationToken', type: 'text', advanced: true, label: { zh: 'Webhook 校验令牌', en: 'Webhook verification token' },
+      hint: { zh: '可选：飞书事件订阅的 Verification Token，用于校验推送事件和 URL 挑战。', en: 'Optional: Feishu event subscription Verification Token used to verify pushed callbacks and URL challenges.' } },
+    { key: 'webhookEncryptKey', type: 'text', advanced: true, label: { zh: 'Webhook 签名密钥', en: 'Webhook encrypt key' },
+      hint: { zh: '可选：飞书事件订阅的 Encrypt Key，用于校验 X-Lark-Signature 签名与防重放时间戳。', en: 'Optional: Feishu event subscription Encrypt Key used to verify X-Lark-Signature digests and replay timestamps.' } },
   ],
   health: ['feishu', 'history'],
   scope({ meta }, config) {

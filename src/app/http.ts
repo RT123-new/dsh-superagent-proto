@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type BlockedEffect, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
@@ -41,11 +42,12 @@ export interface HttpHost {
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
-  readonly executor: Pick<DshExecutor, 'activeCount'>
+  readonly executor: Pick<DshExecutor, 'activeCount'> & Partial<Pick<DshExecutor, 'pruneWorkspaces'>>
   readonly effects: Pick<Effects, 'blocked' | 'blockedPage' | 'blockedCount' | 'rearm'> & Partial<Pick<Effects, 'rearmAll'>>
   readonly events?: EventBus
-  readonly budget?: Pick<BudgetGuard, 'summary'>
+  readonly budget?: Pick<BudgetGuard, 'summary'> & Partial<Pick<BudgetGuard, 'ticketUsage'>>
   githubWebhook?(headers: IncomingMessage['headers'], rawBody: Buffer): { status: number; body: Record<string, unknown> }
+  feishuWebhook?(headers: IncomingMessage['headers'], rawBody: Buffer): { status: number; body: Record<string, unknown> }
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string
@@ -135,7 +137,8 @@ export type StateView = ReturnType<typeof stateView>
 function ticketPage(runtime: HttpHost, id: string) {
   const detail = ticketDetail(views(runtime), id), ticket = runtime.store.tickets.get(id)
   if (!detail || !ticket) throw new RouteError(404, 'Ticket not found')
-  return { ...detail, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [] }
+  const usage = runtime.budget?.ticketUsage?.(id)
+  return { ...detail, environment: runtime.configured() ? runtime.ticketEnvironment(ticket) : [], ...(usage ? { usage } : {}) }
 }
 export type TicketPageView = ReturnType<typeof ticketPage>
 function promptsView(runtime: HttpHost, revision: number | undefined, offset: number) {
@@ -227,14 +230,19 @@ function routes(runtime: HttpHost): Routes {
       const rows = runtime.effects.blockedPage({ limit: limit + 1, after: cursor })
       const page = rows.slice(0, limit)
       const nextCursor = rows.length > limit ? String(page.at(-1)!.seq) : undefined
-      return { items: page.map(row => blockedItem(row.kind, row)), count: runtime.effects.blockedCount(), nextCursor }
+      return { items: page.map(row => blockedItem(row.kind, row, runtime)), count: runtime.effects.blockedCount(), nextCursor }
     },
     'POST effects/:kind/rearm': async ({ params, body }) => {
       const kind = z.enum(EFFECT_KINDS).safeParse(params.kind)
       if (!kind.success) throw new RouteError(404, 'Unknown effect kind')
-      // The server independently validates an explicit acknowledgement before rearming an unknown-outcome row.
-      const { key, acknowledgeUnknownOutcome, expectedGeneration } = z.object({ key: z.string().min(1).max(512), acknowledgeUnknownOutcome: z.boolean().optional(), expectedGeneration: z.number().int().nonnegative().optional() }).strict().parse(await body())
-      return runtime.effects.rearm(kind.data, key, { acknowledgeUnknownOutcome, expectedGeneration })
+      // The server independently validates explicit acknowledgements before rearming an unknown-outcome or expired-window row.
+      const { key, acknowledgeUnknownOutcome, acknowledgeExpiredWindow, expectedGeneration } = z.object({
+        key: z.string().min(1).max(512),
+        acknowledgeUnknownOutcome: z.boolean().optional(),
+        acknowledgeExpiredWindow: z.boolean().optional(),
+        expectedGeneration: z.number().int().nonnegative().optional(),
+      }).strict().parse(await body())
+      return runtime.effects.rearm(kind.data, key, { acknowledgeUnknownOutcome, acknowledgeExpiredWindow, expectedGeneration })
     },
     'POST effects/rearm-all': async ({ body }) => {
       if (!runtime.effects.rearmAll) throw new RouteError(404, 'Bulk rearm is unavailable')
@@ -265,15 +273,38 @@ function routes(runtime: HttpHost): Routes {
       const result = store.prune(parsed)
       return { ...result, stats: store.stats() }
     },
+    'GET store/integrity': () => store.integrityCheck(),
+    'POST store/backup': async ({ body }) => {
+      const parsed = z.object({
+        label: z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/).optional(),
+        keepLatest: z.number().int().min(1).max(1000).optional(),
+      }).strict().parse(await body())
+      return store.backup(join(runtime.machine.stateDir, 'backups'), parsed)
+    },
+    'POST executor/prune-workspaces': async ({ body }) => {
+      if (!runtime.executor.pruneWorkspaces) throw new RouteError(404, 'Workspace pruning unavailable')
+      const parsed = z.object({
+        olderThanDays: z.number().int().min(0).max(3650).optional(),
+        dryRun: z.boolean().optional(),
+        includeDirty: z.boolean().optional(),
+      }).strict().parse(await body())
+      return runtime.executor.pruneWorkspaces(parsed)
+    },
     'GET diagnostics/export': () => {
       const dbStats = typeof (store as Partial<Store>).stats === 'function' ? store.stats() : undefined
+      const rawSources = store.settings().sources
+      const sources = Object.fromEntries(Object.entries(rawSources).map(([id, instance]) => [
+        id,
+        { enabled: instance.enabled, config: redactSensitive(instance.config) },
+      ]))
       return {
         exportedAt: new Date().toISOString(),
         state: stateView(runtime),
+        sources,
         ...(dbStats ? { dbStats } : {}),
         blocked: {
           count: runtime.effects.blockedCount(),
-          sample: runtime.effects.blockedPage({ limit: 50 }).map(row => blockedItem(row.kind, row)),
+          sample: runtime.effects.blockedPage({ limit: 50 }).map(row => blockedItem(row.kind, row, runtime)),
         },
         ...(runtime.budget ? { budget: runtime.budget.summary() } : {}),
         ...metricsFields(runtime),
@@ -325,10 +356,39 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', '::1', 'localh
 const EFFECT_KINDS = ['assessment', 'launch', 'delivery', 'relay', 'notice', 'reply'] as const satisfies readonly EffectKind[]
 const BlockedQuery = z.object({ limit: z.coerce.number().int().min(1).max(1000).default(200), cursor: z.coerce.number().int().nonnegative().optional() }).strict()
 const ERROR_CLASSES: ReadonlySet<string> = new Set(['cancelled', 'unauthorized', 'permanent', 'programming_error', 'rate_limited', 'provider_temporary', 'transient'])
+const SENSITIVE_KEY = /(?:secret|token|encryptkey|password|apikey)/i
+function redactSensitive(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactSensitive)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+    k,
+    SENSITIVE_KEY.test(k) && typeof v === 'string' && v.length > 0 ? '[redacted]' : redactSensitive(v),
+  ]))
+}
 /** Only the static class and counters leave the host: the stored error text can carry remote content and is never returned. */
-export function blockedItem(kind: EffectKind, row: { key: string; error: string; attempts: number; since: string; generation: number }): BlockedEffect {
+export function blockedItem(
+  kind: EffectKind,
+  row: { key: string; error: string; attempts: number; since: string; generation: number },
+  runtime?: Pick<HttpHost, 'store' | 'sources'>,
+): BlockedEffect {
   const found = /^blocked:([a-z_]+):/.exec(row.error)?.[1] ?? ''
-  return { kind, key: row.key, class: ERROR_CLASSES.has(found) ? found : 'unknown', attempts: row.attempts, since: row.since, attemptUnknown: row.error.endsWith(` ${ATTEMPT_UNKNOWN}`) || row.error === ATTEMPT_UNKNOWN, generation: row.generation }
+  const attemptUnknown = row.error.endsWith(` ${ATTEMPT_UNKNOWN}`) || row.error === ATTEMPT_UNKNOWN
+  let expiredWindow = false
+  if (kind === 'reply' && attemptUnknown && runtime?.store?.receipts && runtime?.sources?.channelIdempotencyWindow) {
+    const receipt = runtime.store.receipts.get(row.key)
+    const window = receipt?.status === 'pending' && receipt.providerContact && receipt.unknownAcknowledged !== true
+      ? runtime.sources.channelIdempotencyWindow(receipt.channel.source)
+      : undefined
+    if (window !== undefined) {
+      const queuedAt = receipt!.queuedAt ? Date.parse(receipt!.queuedAt) : Number.NaN
+      const now = Date.now()
+      if (!Number.isFinite(queuedAt) || queuedAt > now || now - queuedAt >= window) expiredWindow = true
+    }
+  }
+  return {
+    kind, key: row.key, class: ERROR_CLASSES.has(found) ? found : 'unknown', attempts: row.attempts, since: row.since,
+    attemptUnknown, ...(expiredWindow ? { expiredWindow: true } : {}), generation: row.generation,
+  }
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (!LOOPBACK_HOSTS.has(ctx.webServer.host.toLowerCase())) throw new Error('Orchestrator management requires a loopback Web server')
@@ -350,6 +410,14 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
           const rawBody = await readRawBody(req, 1024 * 1024)
           await runtime.ready
           const result = runtime.githubWebhook(req.headers, rawBody)
+          json(res, result.status, result.body)
+          return
+        }
+        if ((req.method ?? 'GET') === 'POST' && url.pathname === '/orchestrator/api/webhooks/feishu') {
+          if (!runtime.feishuWebhook) { json(res, 404, { error: 'Feishu webhooks are not enabled' }); return }
+          const rawBody = await readRawBody(req, 1024 * 1024)
+          await runtime.ready
+          const result = runtime.feishuWebhook(req.headers, rawBody)
           json(res, result.status, result.body)
           return
         }

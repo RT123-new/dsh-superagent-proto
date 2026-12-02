@@ -111,6 +111,8 @@ export interface PanelServer {
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  unavailable: Array<{ decisionId: string; thread?: ThreadRow; triggerId: string }>
+  budget: ApiResponse<'GET budget'>
 }
 export let server: PanelServer
 
@@ -190,7 +192,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
         health: { name: 'feishu', state: 'error' as const, detail: 'socket closed' } } }],
       ...server.threads.filter(thread => thread.evaluating && thread.evaluating.deadline < new Date().toISOString())
         .map(thread => ({ kind: 'eval-overdue' as const, thread })),
-      { kind: 'eval-unavailable' as const, decisionId: 'u1', thread: threadSummary(), reason: [{ code: 'timeout' }], triggerId: 'e3' },
+      ...server.unavailable.map(item => ({ kind: 'eval-unavailable' as const, decisionId: item.decisionId, thread: item.thread ?? threadSummary(), reason: [{ code: 'timeout' }], triggerId: item.triggerId })),
       ...server.settings.paused ? [{ kind: 'executor-paused' as const }] : [],
       // As on the host, every entry in error that is not a Source's own, a Policy sync, or the individually listed unavailable Evals is a runtime-error.
       ...Object.entries(server.health).filter(([name, item]) => item.state === 'error' && !KINDS.some(kind => kind.health.includes(name))
@@ -251,6 +253,15 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, downPaths: [], pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    unavailable: [{ decisionId: 'u1', triggerId: 'e3' }],
+    budget: {
+      day: '2026-09-23',
+      today: { tokens: 1200, costUsd: 0.015, calls: 4, byComponent: { coordinator: { tokens: 400, costUsd: 0.005, calls: 2 }, worker: { tokens: 800, costUsd: 0.01, calls: 2 }, subagent: { tokens: 0, costUsd: 0, calls: 0 } } },
+      allTime: { tokens: 12000, costUsd: 0.15, calls: 40 },
+      limits: { dailyTokenLimit: null, dailyCostUsdLimit: null, perTicketTokenLimit: null },
+      exceeded: { dailyTokens: false, dailyCost: false },
+      topTickets: [],
+    },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -339,16 +350,65 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST effects/:kind/rearm': { body: true, answer: ({ params, body }) => {
     const item = server.blockedEffects.find(effect => effect.kind === params.kind && effect.key === body.key)
     if (!item) return { rearmed: false }
-    if (item.attemptUnknown && !body.acknowledgeUnknownOutcome) return { rearmed: false }   // an unknown-outcome row needs the explicit acknowledgement
+    if (item.attemptUnknown && !body.acknowledgeUnknownOutcome) return { rearmed: false, requiresAcknowledgement: true }   // an unknown-outcome row needs the explicit acknowledgement
+    if (item.expiredWindow && !body.acknowledgeExpiredWindow) return { rearmed: false, requiresAcknowledgement: true }
     if (body.expectedGeneration != null && body.expectedGeneration !== item.generation) return { rearmed: false }   // production CAS: refuse without mutating
     server.blockedEffects = server.blockedEffects.filter(effect => effect !== item)
     return { rearmed: true }
   } },
-  'POST effects/rearm-all': { answer: () => ({ rearmed: 0, skippedUnknown: 0, skippedInFlight: 0 }) },
-  'POST decisions/dismiss-all': { answer: () => ({ dismissed: 0 }) },
-  'POST store/prune': { body: true, answer: () => ({ dryRun: true, cutoff: '2026-01-01T00:00:00.000Z', deleted: {}, stats: { bytes: 0, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } } }) },
-  'GET diagnostics/export': { answer: () => ({ exportedAt: '2026-01-01T00:00:00.000Z', state: stateView(), metricsState: 'off' }) },
-  'GET budget': { answer: () => ({ day: '2026-01-01', today: { tokens: 0, costUsd: 0, calls: 0, byComponent: { coordinator: { tokens: 0, costUsd: 0, calls: 0 }, worker: { tokens: 0, costUsd: 0, calls: 0 }, subagent: { tokens: 0, costUsd: 0, calls: 0 } } }, allTime: { tokens: 0, costUsd: 0, calls: 0 }, limits: { dailyTokenLimit: null, dailyCostUsdLimit: null, perTicketTokenLimit: null }, exceeded: { dailyTokens: false, dailyCost: false }, topTickets: [] }) },
+  'POST effects/rearm-all': { body: true, answer: ({ body }) => {
+    let rearmed = 0, skippedUnknown = 0
+    server.blockedEffects = server.blockedEffects.filter(item => {
+      if (body.kind && item.kind !== body.kind) return true
+      if (body.class && item.class !== body.class) return true
+      if (item.attemptUnknown && !body.acknowledgeUnknownOutcome) { skippedUnknown++; return true }
+      if (item.expiredWindow && !body.acknowledgeExpiredWindow) { skippedUnknown++; return true }
+      rearmed++
+      return false
+    })
+    return { rearmed, skippedUnknown, skippedInFlight: 0 }
+  } },
+  'POST decisions/dismiss-all': { body: true, answer: () => {
+    const dismissed = server.unavailable.length
+    server.unavailable = []
+    return { dismissed }
+  } },
+  'POST store/prune': { body: true, answer: ({ body }) => ({
+    dryRun: body.dryRun ?? true,
+    cutoff: '2026-08-24T00:00:00.000Z',
+    deleted: { tickets: 3, threads: 2, triggers: 10, decisions: 4, dispositions: 10, deliveredMessages: 5, outbox: 0, prunedSubscriptions: 1, kvKeys: 6 },
+    stats: { bytes: 4096, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } },
+  }) },
+  'GET store/integrity': { answer: () => ({
+    ok: true,
+    details: ['ok'],
+    stats: { bytes: 4096, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } },
+  }) },
+  'POST store/backup': { body: true, answer: ({ body }) => ({
+    fileName: `orchestrator-20260923T000000000Z${body.label ? `-${body.label}` : ''}.sqlite`,
+    path: `/srv/dsh-superagent/backups/orchestrator-20260923T000000000Z${body.label ? `-${body.label}` : ''}.sqlite`,
+    sizeBytes: 65536,
+    createdAt: '2026-09-23T00:00:00.000Z',
+    prunedBackups: 0,
+  }) },
+  'POST executor/prune-workspaces': { body: true, answer: ({ body }) => ({
+    dryRun: body.dryRun ?? true,
+    cutoff: '2026-09-09T00:00:00.000Z',
+    removed: ['old-fix-t0'],
+    skippedDirty: ['dirty-fix-t9'],
+    skippedActive: ['active-fix-t1'],
+    skippedOutsideRoot: [],
+    errors: [],
+  }) },
+  'GET diagnostics/export': { answer: () => ({ exportedAt: '2026-09-23T00:00:00.000Z', state: stateView(), metricsState: 'off' }) },
+  'GET budget': { answer: () => ({
+    ...server.budget,
+    limits: {
+      dailyTokenLimit: server.settings.executor.dailyTokenLimit ?? null,
+      dailyCostUsdLimit: server.settings.executor.dailyCostUsdLimit ?? null,
+      perTicketTokenLimit: server.settings.executor.perTicketTokenLimit ?? null,
+    },
+  }) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)

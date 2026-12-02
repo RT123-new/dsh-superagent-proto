@@ -136,6 +136,57 @@ export class BudgetGuard {
     return row ? { tokens: sumTokens(row), costUsd: Number(row.cost_usd ?? 0), calls: Number(row.calls ?? 0) } : zeroSummary()
   }
 
+  /** Re-evaluates today's usage against current executor limits and updates the `budget` health entry accordingly. */
+  refreshHealth(now: Date | number = Date.now(), summary?: BudgetSummary): BudgetSummary {
+    const nowMs = now instanceof Date ? now.getTime() : now
+    const current = summary ?? this.summary(nowMs)
+    const at = new Date(nowMs).toISOString()
+    const hasLimits = current.limits.dailyTokenLimit !== null || current.limits.dailyCostUsdLimit !== null || current.limits.perTicketTokenLimit !== null
+    if (!hasLimits) {
+      this.health?.set({
+        state: 'ready',
+        detail: `No budget limits configured (${current.today.tokens} tokens / $${current.today.costUsd.toFixed(4)} today)`,
+        at,
+      })
+      return current
+    }
+    if (current.exceeded.dailyTokens || current.exceeded.dailyCost) {
+      const reason: BudgetReason = current.exceeded.dailyTokens ? 'daily_tokens' : 'daily_cost'
+      this.health?.set({
+        state: 'error',
+        detail: `Budget limit exceeded (${reason}): ${current.today.tokens} tokens / $${current.today.costUsd.toFixed(4)} today`,
+        at,
+      })
+      return current
+    }
+    const warning = Boolean(
+      (current.limits.dailyTokenLimit !== null && current.today.tokens >= current.limits.dailyTokenLimit * 0.8)
+      || (current.limits.dailyCostUsdLimit !== null && current.today.costUsd >= current.limits.dailyCostUsdLimit * 0.8),
+    )
+    this.health?.set({
+      state: 'ready',
+      detail: warning
+        ? `Approaching budget limit: ${current.today.tokens} tokens / $${current.today.costUsd.toFixed(4)} today`
+        : `Within budget: ${current.today.tokens} tokens / $${current.today.costUsd.toFixed(4)} today`,
+      at,
+    })
+    return current
+  }
+
+  /** Returns persisted all-time token, USD cost, and call totals for `ticketId`, or `undefined` if no calls have been recorded. */
+  ticketUsage(ticketId: string): ComponentUsageSummary | undefined {
+    this.flush()
+    const row = this.store.db.prepare(
+      "SELECT input_tokens, cache_read_tokens, output_tokens, cache_write_tokens, reasoning_tokens, cost_usd, calls FROM budget_usage WHERE day = 'total' AND scope = ?",
+    ).get(`ticket:${ticketId}`) as Partial<UsageRow> | undefined
+    if (!row) return undefined
+    const tokens = sumTokens(row)
+    const costUsd = Number(row.cost_usd ?? 0)
+    const calls = Number(row.calls ?? 0)
+    if (tokens === 0 && costUsd === 0 && calls === 0) return undefined
+    return { tokens, costUsd, calls }
+  }
+
   /** Buffers one model usage observation and enforces configured budget thresholds (flushing synchronously when caps exist). */
   record(
     info: { sessionId: string; component: 'coordinator' | 'worker' | 'subagent'; usage?: TokenUsage; costUsd: number | null },
@@ -152,6 +203,7 @@ export class BudgetGuard {
     const exec = this.settings().executor
     const hasLimits = exec.dailyTokenLimit != null || exec.dailyCostUsdLimit != null || exec.perTicketTokenLimit != null
     if (!hasLimits) {
+      if (this.health?.get()?.state === 'error') this.refreshHealth(nowMs)
       if (!this.flushScheduled) {
         this.flushScheduled = true
         queueMicrotask(() => {
@@ -182,13 +234,7 @@ export class BudgetGuard {
         this.onThreshold?.(status)
       }
     } else {
-      this.health?.set({
-        state: 'ready',
-        detail: warning
-          ? `Approaching budget limit: ${summary.today.tokens} tokens / $${summary.today.costUsd.toFixed(4)} today`
-          : `Within budget: ${summary.today.tokens} tokens / $${summary.today.costUsd.toFixed(4)} today`,
-        at,
-      })
+      this.refreshHealth(nowMs, summary)
       if (warning && this.lastWarnDay !== day) {
         this.lastWarnDay = day
         this.onThreshold?.(status)
@@ -200,6 +246,7 @@ export class BudgetGuard {
   check(ticketId?: string, nowMs = Date.now()): { allowed: boolean; reason?: BudgetReason; summary: BudgetSummary } {
     this.flush()
     const summary = this.summary(nowMs)
+    this.refreshHealth(nowMs, summary)
     if (summary.exceeded.dailyTokens) return { allowed: false, reason: 'daily_tokens', summary }
     if (summary.exceeded.dailyCost) return { allowed: false, reason: 'daily_cost', summary }
     if (ticketId && summary.limits.perTicketTokenLimit !== null) {

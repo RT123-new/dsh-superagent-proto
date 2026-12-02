@@ -9,6 +9,8 @@ import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
 import type { BudgetSummary } from './budget.ts'
+import type { BackupResult, IntegrityCheckResult, PruneReport, Store } from './store.ts'
+import type { PruneWorkspacesReport } from '../executor/dsh.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -19,7 +21,7 @@ interface Paged { offset?: number; limit?: number }
 type Delivery = 'injected' | 'pending'
 
 /** A parked effect row as the operator sees it: static categories only, never the stored error text or payload. */
-export interface BlockedEffect { kind: string; key: string; class: string; attempts: number; since: string; attemptUnknown: boolean; generation: number }
+export interface BlockedEffect { kind: string; key: string; class: string; attempts: number; since: string; attemptUnknown: boolean; expiredWindow?: boolean; generation: number }
 
 export interface Api {
   'GET state': { response: StateView }
@@ -38,10 +40,13 @@ export interface Api {
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
   'GET effects/blocked': { query?: { limit?: number; cursor?: number }; response: { items: BlockedEffect[]; count: number; nextCursor?: string } }
-  'POST effects/:kind/rearm': { body: { key: string; acknowledgeUnknownOutcome?: boolean; expectedGeneration?: number }; response: { rearmed: boolean; requiresAcknowledgement?: boolean } }
-  'POST effects/rearm-all': { body?: { kind?: string; class?: string; acknowledgeUnknownOutcome?: boolean; acknowledgeExpiredWindow?: boolean }; response: { rearmed: number; skippedUnknown: number; skippedInFlight: number } }
-  'POST decisions/dismiss-all': { body?: { window?: '24h' }; response: { dismissed: number } }
-  'POST store/prune': { body: { olderThanDays: number; dryRun?: boolean; pruneOutbox?: boolean }; response: { dryRun: boolean; cutoff: string; deleted: Record<string, number>; stats: ReturnType<import('./store.ts').Store['stats']> } }
+  'POST effects/:kind/rearm': { body: { key: string; acknowledgeUnknownOutcome?: boolean; acknowledgeExpiredWindow?: boolean; expectedGeneration?: number }; response: { rearmed: boolean; requiresAcknowledgement?: boolean } }
+  'POST effects/rearm-all': { body: { kind?: string; class?: string; acknowledgeUnknownOutcome?: boolean; acknowledgeExpiredWindow?: boolean }; response: { rearmed: number; skippedUnknown: number; skippedInFlight: number } }
+  'POST decisions/dismiss-all': { body: { window?: '24h' }; response: { dismissed: number } }
+  'POST store/prune': { body: { olderThanDays: number; dryRun?: boolean; pruneOutbox?: boolean }; response: PruneReport & { stats: ReturnType<Store['stats']> } }
+  'GET store/integrity': { response: IntegrityCheckResult }
+  'POST store/backup': { body: { label?: string; keepLatest?: number }; response: BackupResult }
+  'POST executor/prune-workspaces': { body: { olderThanDays?: number; dryRun?: boolean; includeDirty?: boolean }; response: PruneWorkspacesReport }
   'GET diagnostics/export': { response: Record<string, unknown> }
   'GET budget': { response: BudgetSummary }
   'POST tickets/:id/stop': { response: { stopped: true } }

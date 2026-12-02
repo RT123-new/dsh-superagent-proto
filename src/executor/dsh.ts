@@ -3,8 +3,10 @@ import { healthErrorDetail } from '../app/retry-policy.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { mkdir, readdir, realpath, rmdir, stat } from 'node:fs/promises'
-import { dirname, join, sep } from 'node:path'
+import { execFile } from 'node:child_process'
+import { lstat, mkdir, readdir, realpath, rm, rmdir, stat } from 'node:fs/promises'
+import { dirname, join, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
@@ -21,7 +23,20 @@ import { resumeSnapshotHint, validatedResumeSnapshot } from '../app/resume-snaps
 import { KV } from '../kv.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
-import { currentOwner, foreignOwnerMayBeLive, inspectPreparation, preparationIdentity, writePreparation, type PreparationRecord } from './workspace.ts'
+import { currentOwner, foreignOwnerMayBeLive, inspectPreparation, preparationIdentity, removePreparation, writePreparation, type PreparationRecord } from './workspace.ts'
+
+const execFileAsync = promisify(execFile)
+
+/** Result of `DshExecutor.pruneWorkspaces`, summarizing removed or candidate directories and safety skips. */
+export interface PruneWorkspacesReport {
+  dryRun: boolean
+  cutoff: string
+  removed: string[]
+  skippedDirty: string[]
+  skippedActive: string[]
+  skippedOutsideRoot: string[]
+  errors: { name: string; error: string }[]
+}
 import { Probe as ProbeImpl, type Probe } from '../infra/metrics-probe.ts'
 import { SessionTimeline } from '../infra/metrics-lifecycle.ts'
 import { PreparationQuiescenceUnknown, runPreparationCommand } from './preparation-command.ts'
@@ -1051,5 +1066,144 @@ export class DshExecutor implements Executor {
         this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
       }
     })
+  }
+  /**
+   * Reclaims ended-ticket workspace directories older than `olderThanDays` strictly within `executionRoot`.
+   * Skips directories owned by active/preparing/stopping/settling tickets, symlinked or out-of-root paths,
+   * and dirty git worktrees unless `includeDirty: true`. Removes git worktree metadata and preparation records when `!dryRun`.
+   */
+  async pruneWorkspaces(options?: { olderThanDays?: number; dryRun?: boolean; includeDirty?: boolean; now?: number }): Promise<PruneWorkspacesReport> {
+    const rawDays = options?.olderThanDays ?? 14
+    const days = Math.floor(rawDays)
+    if (!Number.isFinite(days) || days < 0 || days > 3650) throw new RangeError('olderThanDays must be an integer between 0 and 3650')
+    const dryRun = options?.dryRun ?? true
+    const includeDirty = !!options?.includeDirty
+    const nowMs = options?.now ?? Date.now()
+    const cutoffMs = nowMs - days * 86_400_000
+    const cutoff = new Date(cutoffMs).toISOString()
+
+    const removed: string[] = []
+    const skippedDirty: string[] = []
+    const skippedActive: string[] = []
+    const skippedOutsideRoot: string[] = []
+    const errors: { name: string; error: string }[] = []
+
+    const root = executionRoot(this.host.store.settings(), this.host.machine.stateDir)
+    const realRoot = await realpath(root).catch(() => null)
+    if (!realRoot) {
+      return { dryRun, cutoff, removed, skippedDirty, skippedActive, skippedOutsideRoot, errors }
+    }
+
+    const allTickets = this.host.store.tickets.list()
+    const activeTicketIds = new Set<string>()
+    const activeDirs = new Set<string>()
+    const activeRealDirs = new Set<string>()
+    const recentDirs = new Set<string>()
+    const recentRealDirs = new Set<string>()
+    for (const ticket of allTickets) {
+      const isBusy = !ticket.ended
+        || this.running(ticket)
+        || this.preparing.has(ticket.id)
+        || this.stopping.has(ticket.id)
+        || this.settling.has(ticket.id)
+        || this.uncertainPreparations.has(ticket.id)
+      const dir = ticket.execution?.directory
+      if (isBusy) {
+        activeTicketIds.add(ticket.id)
+        if (dir) {
+          activeDirs.add(resolve(dir))
+          const real = await realpath(dir).catch(() => null)
+          if (real) activeRealDirs.add(real)
+        }
+        continue
+      }
+      const endedMs = Date.parse(ticket.ended!.at)
+      if (!Number.isFinite(endedMs) || endedMs >= cutoffMs) {
+        if (dir) {
+          recentDirs.add(resolve(dir))
+          const real = await realpath(dir).catch(() => null)
+          if (real) recentRealDirs.add(real)
+        }
+      }
+    }
+
+    const seenDirs = new Set<string>()
+    for (const ticket of allTickets) {
+      if (!ticket.ended) continue
+      const dir = ticket.execution?.directory
+      const name = ticket.execution?.name
+      if (!dir || !name) continue
+      const resolvedDir = resolve(dir)
+      if (seenDirs.has(resolvedDir)) continue
+      seenDirs.add(resolvedDir)
+
+      const endedMs = Date.parse(ticket.ended.at)
+      if (!Number.isFinite(endedMs) || endedMs >= cutoffMs || recentDirs.has(resolvedDir)) continue
+
+      if (activeTicketIds.has(ticket.id) || activeDirs.has(resolvedDir)) {
+        skippedActive.push(name)
+        continue
+      }
+
+      const entryStat = await lstat(dir).catch(() => null)
+      if (!entryStat) continue
+      if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+        skippedOutsideRoot.push(name)
+        continue
+      }
+
+      const realDir = await realpath(dir).catch(() => null)
+      if (!realDir || realDir === realRoot || dirname(realDir) !== realRoot || !realDir.startsWith(realRoot + sep)) {
+        skippedOutsideRoot.push(name)
+        continue
+      }
+      if (recentRealDirs.has(realDir)) continue
+      if (activeRealDirs.has(realDir)) {
+        skippedActive.push(name)
+        continue
+      }
+
+      let isGitRepo = false
+      try {
+        const { stdout } = await execFileAsync('git', ['-C', realDir, 'status', '--porcelain'], { timeout: 5_000 })
+        isGitRepo = true
+        if (stdout.trim().length > 0 && !includeDirty) {
+          skippedDirty.push(name)
+          continue
+        }
+      } catch (err) {
+        // Non-git directories have no dirty git state; only treat git timeouts or unexpected failures as errors if clearly not "not a git repo".
+        const stderr = String((err as { stderr?: unknown })?.stderr ?? '')
+        if (stderr && !/not a git repository/i.test(stderr)) {
+          errors.push({ name, error: stderr.trim() || String(err) })
+          continue
+        }
+      }
+
+      if (!dryRun) {
+        try {
+          if (isGitRepo) {
+            const common = await execFileAsync('git', ['-C', realDir, 'rev-parse', '--git-common-dir'], { timeout: 5_000 })
+              .then(r => r.stdout.trim())
+              .catch(() => '')
+            if (common) {
+              const commonAbs = resolve(realDir, common)
+              const repoRoot = dirname(commonAbs)
+              if (repoRoot && repoRoot !== realDir) {
+                await execFileAsync('git', ['-C', repoRoot, 'worktree', 'remove', '--force', realDir], { timeout: 5_000 }).catch(() => {})
+              }
+            }
+          }
+          await rm(realDir, { recursive: true, force: true })
+          await removePreparation(this.host.machine.stateDir, name)
+        } catch (err) {
+          errors.push({ name, error: err instanceof Error ? err.message : String(err) })
+          continue
+        }
+      }
+      removed.push(name)
+    }
+
+    return { dryRun, cutoff, removed, skippedDirty, skippedActive, skippedOutsideRoot, errors }
   }
 }

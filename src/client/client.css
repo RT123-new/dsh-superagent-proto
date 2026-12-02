@@ -511,3 +511,6 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 @media (prefers-reduced-motion: reduce) {
   .dt-btn, .dt-workspace-nav .dt-tab, .dt-capacity-fill, .dt-latency-fill { transition: none; animation: none; }
 }
+.dt-checkbox { display: inline-flex; align-items: center; gap: 6px; font-size: var(--dt-text-meta); color: var(--dsw-alias-text-secondary); cursor: pointer; }
+.dt-maint-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.dt-maint-result { margin: 4px 0 0; font-size: var(--dt-text-meta); color: var(--dsw-alias-text-secondary); }

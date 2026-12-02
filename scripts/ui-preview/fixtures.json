@@ -529,6 +529,32 @@
               "zh": "查询原消息链接最多等待的时间；超时后智能体改为直接读取原消息。",
               "en": "How long to wait for an original message's link; after that, agents read the message itself."
             }
+          },
+          {
+            "key": "webhookVerificationToken",
+            "type": "text",
+            "advanced": true,
+            "label": {
+              "zh": "Webhook 校验令牌",
+              "en": "Webhook verification token"
+            },
+            "hint": {
+              "zh": "可选：飞书事件订阅的 Verification Token，用于校验推送事件和 URL 挑战。",
+              "en": "Optional: Feishu event subscription Verification Token used to verify pushed callbacks and URL challenges."
+            }
+          },
+          {
+            "key": "webhookEncryptKey",
+            "type": "text",
+            "advanced": true,
+            "label": {
+              "zh": "Webhook 签名密钥",
+              "en": "Webhook encrypt key"
+            },
+            "hint": {
+              "zh": "可选：飞书事件订阅的 Encrypt Key，用于校验 X-Lark-Signature 签名与防重放时间戳。",
+              "en": "Optional: Feishu event subscription Encrypt Key used to verify X-Lark-Signature digests and replay timestamps."
+            }
           }
         ],
         "facts": {
@@ -1534,6 +1560,80 @@
     "sessions": [],
     "notificationPending": false,
     "next_offset": null
+  },
+  "budget": {
+    "day": "2026-09-23",
+    "today": {
+      "tokens": 1200,
+      "costUsd": 0.015,
+      "calls": 4,
+      "byComponent": {
+        "coordinator": {
+          "tokens": 400,
+          "costUsd": 0.005,
+          "calls": 2
+        },
+        "worker": {
+          "tokens": 800,
+          "costUsd": 0.01,
+          "calls": 2
+        },
+        "subagent": {
+          "tokens": 0,
+          "costUsd": 0,
+          "calls": 0
+        }
+      }
+    },
+    "allTime": {
+      "tokens": 12000,
+      "costUsd": 0.15,
+      "calls": 40
+    },
+    "limits": {
+      "dailyTokenLimit": null,
+      "dailyCostUsdLimit": null,
+      "perTicketTokenLimit": null
+    },
+    "exceeded": {
+      "dailyTokens": false,
+      "dailyCost": false
+    },
+    "topTickets": []
+  },
+  "diagnostics/export": {
+    "exportedAt": "2026-09-23T00:00:00.000Z",
+    "state": {
+      "setup": {
+        "machine": {
+          "stateDir": "/srv/dsh-superagent",
+          "promptMaxChars": 100000,
+          "admissionContextMaxPages": 10,
+          "admissionContextTimeoutMs": 15000
+        },
+        "problem": null,
+        "feishuProblem": null,
+        "accounts": {
+          "repository": "RT123-new/dsh-superagent-proto",
+          "agent": "superagent",
+          "feishu": {
+            "appId": "cli_bot",
+            "brand": "feishu",
+            "botId": "ou_bot",
+            "name": "Widgets Bot"
+          }
+        }
+      },
+      "load": {
+        "running": 2,
+        "queued": 0,
+        "maxWorkers": 4
+      },
+      "masterId": "master",
+      "paused": false,
+      "health": {}
+    },
+    "metricsState": "off"
   },
   "tickets/t-review": {
     "id": "t-review",

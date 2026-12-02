@@ -411,7 +411,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 | `src/app/events.ts` | Bounded in-memory `EventBus` publishing redacted state-change events with monotonic IDs and replay ring buffer for SSE clients |
 | `src/app/budget.ts` | Persistent SQLite token and USD spend accounting (`BudgetGuard`) and pre-flight budget limit checks across roles |
-| `src/sources/github-webhook.ts` | HMAC-SHA256-verified GitHub webhook receiver translating live repository events into domain Triggers and closes |
+| `src/sources/github-webhook.ts` | HMAC-SHA256-verified GitHub webhook receiver translating live repository events into domain Triggers, PR bindings, and CI transitions |
+| `src/sources/feishu-webhook.ts` | Push-driven Feishu Open Platform webhook receiver with URL challenge, SHA-256 signature verification, replay guard, and durable event dedup |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
@@ -560,6 +561,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/audit-sources-fixes.spec.ts` | Feishu/GitHub transport, process-group cleanup, setup environment, and settings regressions. |
 | `tests/audit-api-ui-fixes.spec.tsx` | HTTP API hardening, overview bounds, React workspace UI, CSS, and locale regressions. |
 | `tests/scalability-and-capabilities.spec.ts` | SQLite FTS5 trigram search, pushed-down pagination, retention pruning, bounded polling concurrency, slot wakeup, SSE EventBus, GitHub webhooks, BudgetGuard, bulk endpoints, and UI preview fixes. |
+| `tests/next-wave-backend.spec.ts` | Next-wave backend fixes, efficiencies, and capabilities: Prompts history resilience, BudgetGuard recovery & telemetry, expired-window rearm, GitHub/Feishu webhooks, Store caches/KV prune/backup/integrity, workspace GC, and `orchestrator_read` search & budget resources. |
+| `tests/next-wave-ui.spec.tsx` | Next-wave UI tests: balanced-parentheses Markdown URLs, windowed Ticket inputs & spend telemetry, Execution budget controls & bulk/expired rearm, Overview bulk dismiss-all, and Deployment maintenance & diagnostics controls in EN and ZH. |
 
 ## Persistence
 

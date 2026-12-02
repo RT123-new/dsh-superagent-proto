@@ -6,7 +6,7 @@
  * and each write is a temporary file atomically renamed over the record, so a crash cannot leave half a record.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 
@@ -75,6 +75,12 @@ export function preparationIdentity(input: { repository: string; prepareCommand:
 
 const recordPath = (stateDir: string, name: string): string =>
   join(stateDir, 'workspaces', `${name.replace(/[^A-Za-z0-9._-]/g, '_')}.json`)
+
+/** Removes the persisted workspace preparation record for `name` when present. */
+export async function removePreparation(stateDir: string, name: string): Promise<void> {
+  if (!name) return
+  await rm(recordPath(stateDir, name), { force: true })
+}
 
 /** Reads the workspace's preparation record; a missing or unreadable record counts as no record (unprepared). */
 export async function readPreparation(stateDir: string, name: string): Promise<PreparationRecord | undefined> {

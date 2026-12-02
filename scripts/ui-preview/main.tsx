@@ -129,6 +129,15 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   }
   if (path.endsWith('/labels')) return response({ added: [] })
   if (path === 'setup/check') { announce(previewMessage); return response({ error: 'The installed host performs connection checks. This preview does not contact providers.' }, 422) }
+  if (path === 'decisions/dismiss-all') {
+    const before = data.overview.problems.length
+    data.overview.problems = data.overview.problems.filter((problem: any) => problem.kind !== 'eval-unavailable')
+    return response({ dismissed: before - data.overview.problems.length })
+  }
+  if (path === 'effects/rearm-all') return response({ rearmed: 0, skippedUnknown: 0, skippedInFlight: 0 })
+  if (path === 'store/backup') return response({ fileName: 'orchestrator-preview.sqlite', path: '/preview/backups/orchestrator-preview.sqlite', sizeBytes: 65536, createdAt: new Date().toISOString(), prunedBackups: 0 })
+  if (path === 'store/prune') return response({ dryRun: body.dryRun ?? true, cutoff: new Date().toISOString(), deleted: { tickets: 0, threads: 0, triggers: 0, decisions: 0, dispositions: 0, deliveredMessages: 0, outbox: 0, prunedSubscriptions: 0, kvKeys: 0 }, stats: { bytes: 65536, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } } })
+  if (path === 'executor/prune-workspaces') return response({ dryRun: body.dryRun ?? true, cutoff: new Date().toISOString(), removed: [], skippedDirty: [], skippedActive: [], skippedOutsideRoot: [], errors: [] })
   if (path.startsWith('policy-sync/')) return response({ policy: data.settings.blocks.policy.value.sources[path.split('/')[1]!] })
   if (path.startsWith('effects/')) return response({ rearmed: false })
   return response({ error: 'This operation requires the installed host.' }, 422)

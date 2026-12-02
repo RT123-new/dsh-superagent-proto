@@ -59,7 +59,7 @@ it('exports deterministic preview data from the panel contract fixture', async (
       facts: { number: { value: '#53' } }, tickets: [{ id: checks.id, title: checks.title, state: 'open' }] })]
   const snapshots: Record<string, unknown> = {}
   const paths = ['state', 'overview', 'sources', 'settings', 'tickets', 'tickets?state=ended', 'threads', 'decisions',
-    'effects/blocked', 'policy/history', 'models', 'prompts']
+    'effects/blocked', 'policy/history', 'models', 'prompts', 'budget', 'diagnostics/export']
   for (const ticket of [...server.tickets.open, done]) paths.push('tickets/' + ticket.id)
   for (const path of paths) {
     const response = await fetch('/orchestrator/api/' + path)

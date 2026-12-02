@@ -1,7 +1,7 @@
 /** SQLite persistence for domain aggregates, key-value state, settings history, and the channel outbox. */
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import { chmodSync, mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite'
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { dirname, resolve, sep } from 'node:path'
 import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
@@ -9,6 +9,30 @@ import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave }
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
+
+/** Report returned by `Store.prune()` detailing deleted (or dry-run candidate) rows and KV keys. */
+export interface PruneReport {
+  dryRun: boolean
+  cutoff: string
+  deleted: {
+    tickets: number; threads: number; triggers: number; decisions: number
+    dispositions: number; deliveredMessages: number; outbox: number; prunedSubscriptions: number; kvKeys: number
+  }
+}
+/** Result returned by `Store.integrityCheck()`. */
+export interface IntegrityCheckResult {
+  ok: boolean
+  details: string[]
+  stats: ReturnType<Store['stats']>
+}
+/** Result returned by `Store.backup()`. */
+export interface BackupResult {
+  fileName: string
+  path: string
+  sizeBytes: number
+  createdAt: string
+  prunedBackups: number
+}
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
@@ -69,6 +93,8 @@ export { SCHEMA_VERSION }
  */
 export class Store implements Repositories {
   readonly db: DatabaseSync
+  private readonly stmts = new Map<string, StatementSync>()
+  private settingsCache?: { revRaw: string | undefined; verRaw: string | undefined; parsed: Settings }
   /**
    * Opens or creates the SQLite database at `path`, migrating schema 10 to schema 11 in a single transaction.
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
@@ -77,7 +103,7 @@ export class Store implements Repositories {
   constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
-    this.read = storeReads(this.db)
+    this.read = storeReads(this.db, sql => this.stmt(sql))
     try {
       chmodSync(path, 0o600)
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -193,9 +219,19 @@ export class Store implements Repositories {
       throw error
     }
   }
+  /** Returns a cached prepared SQLite statement for synchronous `.get()`/`.all()`/`.run()` queries (never `.iterate()`). */
+  stmt(sql: string): StatementSync {
+    let prepared = this.stmts.get(sql)
+    if (!prepared) {
+      prepared = this.db.prepare(sql)
+      this.stmts.set(sql, prepared)
+    }
+    return prepared
+  }
   /** Reconciles generated working-set columns and indexes when opening databases created by earlier versions. */
   private addColumns(): void {
     const columns = (table: string) => new Set(this.db.prepare('SELECT name FROM pragma_table_xinfo(?)').all(table).map(row => String(row.name)))
+    let altered = false
     for (const [table, definitions] of Object.entries(SETS)) {
       // Drop generated columns whose definition changed or that were removed, along with their index, before adding current ones.
       const sql = String(this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql ?? '')
@@ -204,10 +240,14 @@ export class Store implements Repositories {
         if (definitions[name] && sql.includes(`${name} ${definitions[name]}`)) continue
         if (table === 'decision' && (name === 'kind' || name === 'at')) this.db.exec('DROP INDEX IF EXISTS decision_kind_at')
         this.db.exec(`DROP INDEX IF EXISTS ${table}_${name}; ALTER TABLE ${table} DROP COLUMN ${name}`)
+        altered = true
       }
       const existing = columns(table)
       for (const [name, definition] of Object.entries(definitions)) {
-        if (!existing.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)
+        if (!existing.has(name)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)
+          altered = true
+        }
         this.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_${name} ON ${table}(${name}) WHERE ${name} IS NOT NULL`)
       }
     }
@@ -217,18 +257,22 @@ export class Store implements Repositories {
     this.db.exec('CREATE INDEX IF NOT EXISTS ticket_ended_updated ON ticket(ended, updated_at DESC)')
     this.db.exec('CREATE INDEX IF NOT EXISTS ticket_updated ON ticket(updated_at DESC)')
     this.db.exec('CREATE INDEX IF NOT EXISTS thread_last_at ON thread(last_at DESC)')
-    if (!columns('effect').has('generation')) this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+    if (!columns('effect').has('generation')) {
+      this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+      altered = true
+    }
+    if (altered) this.stmts.clear()
   }
-  /** Closes the underlying SQLite database connection. */
-  close(): void { this.db.close() }
+  /** Closes the underlying SQLite database connection and clears cached prepared statements. */
+  close(): void { this.stmts.clear(); this.settingsCache = undefined; this.db.close() }
   /** Parses JSON `value` columns returned by `sql`. */
   private values<T>(sql: string, ...parameters: SQLInputValue[]): T[] {
-    return this.db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
+    return this.stmt(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
   }
   /** Re-indexes which threads a Trigger belongs to, replacing any rows from an earlier save of the same Trigger. */
   private indexThreads(trigger: Trigger): void {
-    this.db.prepare('DELETE FROM trigger_thread WHERE id=?').run(trigger.id)
-    const insert = this.db.prepare('INSERT OR IGNORE INTO trigger_thread VALUES (?,?,?,?)')
+    this.stmt('DELETE FROM trigger_thread WHERE id=?').run(trigger.id)
+    const insert = this.stmt('INSERT OR IGNORE INTO trigger_thread VALUES (?,?,?,?)')
     for (const ref of trigger.threads) insert.run(threadKey(ref), trigger.id, trigger.at, trigger.human ? 1 : 0)
   }
   private depth = 0
@@ -248,6 +292,7 @@ export class Store implements Repositories {
     try { value = operation(); this.db.exec(`RELEASE ${name}`) }
     catch (error) {
       this.committed.splice(level)
+      this.settingsCache = undefined
       this.db.exec(`ROLLBACK TO ${name}`); this.db.exec(`RELEASE ${name}`)
       throw error
     }
@@ -266,36 +311,57 @@ export class Store implements Repositories {
     if (this.depth) this.committed[this.depth - 1]!.push(action)
     else action()
   }
+  /** Reads the raw serialized JSON value for a KV key, or `undefined` when absent. */
+  private rawKv(name: string): string | undefined {
+    const row = this.stmt('SELECT value FROM kv WHERE key=?').get(name)
+    return row === undefined ? undefined : String(row.value)
+  }
   /** Reads a typed KV record by its key in `KV`. */
   get<V>(name: Key<V>): V | undefined {
-    const row = this.db.prepare('SELECT value FROM kv WHERE key=?').get(name)
-    return row === undefined ? undefined : JSON.parse(String(row.value)) as V
+    const raw = this.rawKv(name)
+    return raw === undefined ? undefined : JSON.parse(raw) as V
   }
   /** Writes a typed KV record under `name`. */
   set<V>(name: Key<V>, value: V): void {
-    this.db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
+    if (name === KV.settings.revision || name.startsWith(KV.settings.version.prefix)) this.settingsCache = undefined
+    this.stmt('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
   }
   /** Deletes the KV record at `name`. */
-  delete(name: string): void { this.db.prepare('DELETE FROM kv WHERE key=?').run(name) }
+  delete(name: string): void {
+    if (name === KV.settings.revision || name.startsWith(KV.settings.version.prefix)) this.settingsCache = undefined
+    this.stmt('DELETE FROM kv WHERE key=?').run(name)
+  }
   /** Returns all KV keys belonging to `family` or starting with `prefix`. */
   keys<V>(family: Family<V, never>): Key<V>[]
   keys(prefix: string): string[]
   keys(family: string | { prefix: string }): string[] {
     const prefix = typeof family === 'string' ? family : family.prefix
     const pattern = `${prefix.replace(/[\\%_]/g, match => `\\${match}`)}%`
-    return this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
+    return this.stmt("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
   }
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
   private readonly settingsVersions = new Versions<SettingsVersion>(this, KV.settings.revision, KV.settings.version)
-  /** Current validated settings. */
-  settings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
+  /** Current validated settings (cached against raw KV snapshot and cloned on return so callers cannot mutate cached state). */
+  settings(): Settings {
+    const revRaw = this.rawKv(KV.settings.revision)
+    const rev = revRaw === undefined ? undefined : JSON.parse(revRaw) as number
+    const verRaw = rev === undefined ? undefined : this.rawKv(KV.settings.version(rev))
+    if (this.settingsCache && this.settingsCache.revRaw === revRaw && this.settingsCache.verRaw === verRaw) {
+      return structuredClone(this.settingsCache.parsed)
+    }
+    const snapshot = verRaw === undefined ? undefined : (JSON.parse(verRaw) as SettingsVersion).settings
+    const parsed = SettingsSchema.parse(snapshot ?? {})
+    this.settingsCache = { revRaw, verRaw, parsed }
+    return structuredClone(parsed)
+  }
   /** Revision of one settings block; each configuration page saves against its own block for optimistic concurrency. */
   blockRevision(block: SettingsSave): number { return this.get(KV.settings.block(block)) ?? 0 }
   /** Saves settings as the next revision (making it current) and increments `record.block`'s revision counter when present. */
   saveSettings(value: unknown, record: Omit<SettingsVersion, 'revision' | 'savedAt' | 'settings'> = { source: 'internal', policyVersion: '', policyChanged: false, notified: [] }): Settings {
     const settings = SettingsSchema.parse(value)
     return this.atomic(() => {
+      this.settingsCache = undefined
       this.settingsVersions.save(revision => ({ ...record, revision, savedAt: new Date().toISOString(), settings }))
       if (record.block) this.set(KV.settings.block(record.block), this.blockRevision(record.block) + 1)
       return settings
@@ -305,18 +371,18 @@ export class Store implements Repositories {
   settingsHistory(limit = 20): SettingsVersion[] { return this.settingsVersions.list(limit) }
 
   readonly triggers = {
-    get: (id: string): Trigger | undefined => { const row = this.db.prepare('SELECT value FROM trigger WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Trigger : undefined },
+    get: (id: string): Trigger | undefined => { const row = this.stmt('SELECT value FROM trigger WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Trigger : undefined },
     save: (trigger: Trigger): void => this.atomic(() => {
-      this.db.prepare('INSERT INTO trigger VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, at=excluded.at').run(trigger.id, JSON.stringify(trigger), trigger.at)
+      this.stmt('INSERT INTO trigger VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, at=excluded.at').run(trigger.id, JSON.stringify(trigger), trigger.at)
       this.indexThreads(trigger)
     }),
-    disposition: (id: string): TriggerDisposition | undefined => { const row = this.db.prepare('SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
-    saveDisposition: (id: string, value: TriggerDisposition): void => { this.db.prepare('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)) },
+    disposition: (id: string): TriggerDisposition | undefined => { const row = this.stmt('SELECT value FROM disposition WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TriggerDisposition : undefined },
+    saveDisposition: (id: string, value: TriggerDisposition): void => { this.stmt('INSERT INTO disposition VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, JSON.stringify(value)) },
   }
   readonly threads = {
-    get: (keyValue: string): Thread | undefined => { const row = this.db.prepare('SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
-    save: (thread: Thread): void => { this.db.prepare('INSERT INTO thread VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(thread.key, JSON.stringify(thread)) },
-    list: (): Thread[] => this.db.prepare('SELECT value FROM thread ORDER BY rowid').all().map(row => JSON.parse(String(row.value)) as Thread),
+    get: (keyValue: string): Thread | undefined => { const row = this.stmt('SELECT value FROM thread WHERE key=?').get(keyValue); return row ? JSON.parse(String(row.value)) as Thread : undefined },
+    save: (thread: Thread): void => { this.stmt('INSERT INTO thread VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(thread.key, JSON.stringify(thread)) },
+    list: (): Thread[] => this.stmt('SELECT value FROM thread ORDER BY rowid').all().map(row => JSON.parse(String(row.value)) as Thread),
     active: (): Thread[] => this.values('SELECT value FROM thread WHERE active = 1 ORDER BY rowid'),
     /** Updates human-facing thread metadata (`label`, `url`, and `facts`, where `null` removes a fact by ID); no-op if the thread does not exist. */
     describe: (keyValue: string, patch: { label?: string; url?: string; facts?: Record<string, ThreadFact | null> }): void => {
@@ -337,8 +403,8 @@ export class Store implements Repositories {
     }),
   }
   readonly tickets = {
-    get: (id: string): Ticket | undefined => { const row = this.db.prepare('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
-    save: (ticket: Ticket): void => { this.db.prepare('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
+    get: (id: string): Ticket | undefined => { const row = this.stmt('SELECT value FROM ticket WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Ticket : undefined },
+    save: (ticket: Ticket): void => { this.stmt('INSERT INTO ticket VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(ticket.id, JSON.stringify(ticket)) },
     /** Newest first. */
     list: (): Ticket[] => this.values('SELECT value FROM ticket ORDER BY rowid DESC'),
     /** Newest first. */
@@ -347,9 +413,9 @@ export class Store implements Repositories {
     active: (): Ticket[] => this.values('SELECT value FROM ticket WHERE active = 1 ORDER BY rowid DESC'),
   }
   readonly decisions = {
-    get: (id: string): Decision | undefined => { const row = this.db.prepare('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
-    save: (decision: Decision): void => { this.db.prepare('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
-    byThread: (threadKeyValue: string): Decision[] => this.db.prepare('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
+    get: (id: string): Decision | undefined => { const row = this.stmt('SELECT value FROM decision WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Decision : undefined },
+    save: (decision: Decision): void => { this.stmt('INSERT INTO decision VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value, thread=excluded.thread').run(decision.id, decision.threadKey, JSON.stringify(decision)) },
+    byThread: (threadKeyValue: string): Decision[] => this.stmt('SELECT value FROM decision WHERE thread=? ORDER BY rowid').all(threadKeyValue).map(row => JSON.parse(String(row.value)) as Decision),
   }
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */
   readonly read: ReturnType<typeof storeReads>
@@ -357,12 +423,12 @@ export class Store implements Repositories {
   /** Durable ledger of delivered DSH agent message IDs per session (supplements JSONL history). */
   readonly delivered = {
     has: (session: string, id: string): boolean =>
-      !!this.db.prepare('SELECT 1 FROM delivered_message WHERE session = ? AND id = ?').get(session, id),
+      !!this.stmt('SELECT 1 FROM delivered_message WHERE session = ? AND id = ?').get(session, id),
     record: (session: string, id: string): void => {
-      this.db.prepare('INSERT OR IGNORE INTO delivered_message (session, id) VALUES (?, ?)').run(session, id)
+      this.stmt('INSERT OR IGNORE INTO delivered_message (session, id) VALUES (?, ?)').run(session, id)
     },
     clear: (session: string): void => {
-      this.db.prepare('DELETE FROM delivered_message WHERE session = ?').run(session)
+      this.stmt('DELETE FROM delivered_message WHERE session = ?').run(session)
     },
   }
 
@@ -374,7 +440,7 @@ export class Store implements Repositories {
     /** Pending message receipts, oldest first. */
     waiting: (): Receipt[] => this.values("SELECT value FROM outbox WHERE value ->> '$.status' = 'pending' ORDER BY rowid"),
     /** True if an earlier non-blocked message for the same ticket and conversation is still pending with fewer than `failures` consecutive failed `reply` effect attempts. */
-    behind: (id: string, failures: number): boolean => !!this.db.prepare(`SELECT 1 FROM outbox earlier
+    behind: (id: string, failures: number): boolean => !!this.stmt(`SELECT 1 FROM outbox earlier
       JOIN outbox message ON message.id = ? LEFT JOIN effect ON effect.kind = 'reply' AND effect.key = earlier.id
       WHERE earlier.pending = message.pending AND earlier.rowid < message.rowid
         AND IFNULL(effect.attempts, 0) < ? AND IFNULL(effect.error, '') NOT LIKE 'blocked:%' LIMIT 1`).get(id, failures),
@@ -384,16 +450,16 @@ export class Store implements Repositories {
      */
     add: (message: OutboundMessage): boolean => {
       const receipt: Receipt = { ...message, status: 'pending', queuedAt: new Date().toISOString() }
-      return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
+      return Number(this.stmt('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
     },
     /** Records that a dispatch of `id` may have reached the provider (an ambiguous failure); clears any prior expired-window acknowledgement. */
     markProviderContact: (id: string): void => {
-      this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
+      this.stmt("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
         .run(JSON.stringify({ providerContact: true, unknownAcknowledged: null }), id)
     },
     /** Records an operator's explicit acknowledgement to retry a pending receipt past an expired idempotency window once. */
     acknowledgeUnknown: (id: string): void => {
-      this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
+      this.stmt("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
         .run(JSON.stringify({ unknownAcknowledged: true }), id)
     },
     /**
@@ -403,10 +469,10 @@ export class Store implements Repositories {
     settle: (message: OutboundMessage, outcome: 'sent' | DropReason): void => {
       const settled = outcome === 'sent' ? { status: 'sent' } : { status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
       const { id, channel, text, kind, ticketId } = message
-      const updated = this.db.prepare(`UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND
+      const updated = this.stmt(`UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND
         (value ->> '$.status' = 'pending' OR (value ->> '$.status' = 'dropped' AND value ->> '$.dropped.reason' = 'withdrawnUnknown'))`)
         .run(JSON.stringify({ ...settled, ...outcome === 'sent' ? { dropped: null } : {} }), id)
-      if (!Number(updated.changes)) this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
+      if (!Number(updated.changes)) this.stmt('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
         .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...settled }))
     },
     /**
@@ -414,7 +480,7 @@ export class Store implements Repositories {
      * @returns Whether a pending message with `id` was waiting and removed.
      */
     withdraw: (id: string): boolean =>
-      Number(this.db.prepare("DELETE FROM outbox WHERE id = ? AND value ->> '$.status' = 'pending'").run(id).changes) > 0,
+      Number(this.stmt("DELETE FROM outbox WHERE id = ? AND value ->> '$.status' = 'pending'").run(id).changes) > 0,
   }
 
   /** Returns SQLite database byte footprint and row counts per table for capacity diagnostics. */
@@ -425,9 +491,9 @@ export class Store implements Repositories {
       decision: number; outbox: number; effect: number; delivered_message: number; kv: number; budget_usage: number
     }
   } {
-    const pageCount = Number(this.db.prepare('PRAGMA page_count').get()?.page_count ?? 0)
-    const pageSize = Number(this.db.prepare('PRAGMA page_size').get()?.page_size ?? 0)
-    const count = (table: string) => Number(this.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n ?? 0)
+    const pageCount = Number(this.stmt('PRAGMA page_count').get()?.page_count ?? 0)
+    const pageSize = Number(this.stmt('PRAGMA page_size').get()?.page_size ?? 0)
+    const count = (table: string) => Number(this.stmt(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n ?? 0)
     return {
       bytes: pageCount * pageSize,
       counts: {
@@ -438,23 +504,77 @@ export class Store implements Repositories {
     }
   }
 
+  /** Runs a bounded SQLite quick integrity check (`PRAGMA quick_check(10)`) alongside current table statistics. */
+  integrityCheck(): IntegrityCheckResult {
+    const rows = this.db.prepare('PRAGMA quick_check(10)').all() as Record<string, unknown>[]
+    const details = rows.map(row => String(Object.values(row)[0] ?? ''))
+    const ok = details.length === 1 && details[0] === 'ok'
+    return { ok, details, stats: this.stats() }
+  }
+
   /**
-   * Removes stale ended tickets, unsubscribed idle threads, orphaned triggers/decisions, and dead `human`-ended thread subscriptions
+   * Creates an online atomic compacted SQLite backup via `VACUUM INTO` strictly inside `backupsDir`.
+   * Rejects labels that contain path separators, traversal, or characters outside `[a-zA-Z0-9_-]{1,32}`.
+   */
+  backup(backupsDir: string, options?: { label?: string; keepLatest?: number }): BackupResult {
+    if (!backupsDir || !backupsDir.trim()) throw new RangeError('backupsDir must be non-empty')
+    const rawLabel = options?.label?.trim()
+    if (rawLabel !== undefined && rawLabel !== '' && !/^[a-zA-Z0-9_-]{1,32}$/.test(rawLabel)) {
+      throw new RangeError('Backup label must match /^[a-zA-Z0-9_-]{1,32}$/')
+    }
+    const keepLatest = options?.keepLatest
+    if (keepLatest !== undefined && (!Number.isInteger(keepLatest) || keepLatest < 1)) {
+      throw new RangeError('keepLatest must be an integer >= 1')
+    }
+    mkdirSync(backupsDir, { recursive: true, mode: 0o700 })
+    const realBackupsDir = realpathSync(backupsDir)
+    const createdAt = new Date().toISOString()
+    const stamp = createdAt.replace(/[-:.]/g, '')
+    const suffix = rawLabel ? `-${rawLabel}` : ''
+    let fileName = `orchestrator-${stamp}${suffix}.sqlite`
+    let targetPath = resolve(realBackupsDir, fileName)
+    let collision = 2
+    while (existsSync(targetPath)) {
+      fileName = `orchestrator-${stamp}-${collision++}${suffix}.sqlite`
+      targetPath = resolve(realBackupsDir, fileName)
+    }
+    if (dirname(targetPath) !== realBackupsDir || !targetPath.startsWith(realBackupsDir + sep)) {
+      throw new RangeError('Backup target escapes backups directory')
+    }
+    this.db.prepare('VACUUM INTO ?').run(targetPath)
+    chmodSync(targetPath, 0o600)
+    const sizeBytes = statSync(targetPath).size
+    let prunedBackups = 0
+    if (keepLatest !== undefined) {
+      const existing = readdirSync(realBackupsDir)
+        .filter(name => /^orchestrator-.*\.sqlite$/.test(name))
+        .sort((a, b) => b.localeCompare(a))
+      const keep = new Set<string>([fileName])
+      for (const name of existing) {
+        if (keep.size >= keepLatest) break
+        keep.add(name)
+      }
+      for (const name of existing) {
+        if (keep.has(name)) continue
+        const candidate = resolve(realBackupsDir, name)
+        if (dirname(candidate) !== realBackupsDir || !candidate.startsWith(realBackupsDir + sep)) continue
+        rmSync(candidate, { force: true })
+        prunedBackups++
+      }
+    }
+    return { fileName, path: targetPath, sizeBytes, createdAt, prunedBackups }
+  }
+
+  /**
+   * Removes stale ended tickets, unsubscribed idle threads, orphaned triggers/decisions/KV keys, and dead `human`-ended thread subscriptions
    * strictly older than `olderThanDays`, preserving every live ticket, pending outbox message, active effect, and referenced entity.
    */
-  prune(options: { olderThanDays: number; now?: number; dryRun?: boolean; pruneOutbox?: boolean }): {
-    dryRun: boolean
-    cutoff: string
-    deleted: {
-      tickets: number; threads: number; triggers: number; decisions: number
-      dispositions: number; deliveredMessages: number; outbox: number; prunedSubscriptions: number
-    }
-  } {
+  prune(options: { olderThanDays: number; now?: number; dryRun?: boolean; pruneOutbox?: boolean }): PruneReport {
     const days = Math.floor(options.olderThanDays)
     if (!Number.isFinite(days) || days < 1) throw new RangeError('olderThanDays must be an integer >= 1')
     const cutoff = new Date((options.now ?? Date.now()) - days * 86_400_000).toISOString()
     const dryRun = !!options.dryRun
-    return this.atomic(() => {
+    const report = this.atomic(() => {
       // 1. Prune `ended.by === 'human'` ticket subscriptions from threads since they can never auto-wake again.
       const ticketMetaCache = new Map<string, Ticket | undefined>()
       const getTicket = (id: string) => {
@@ -475,8 +595,8 @@ export class Store implements Repositories {
       }
 
       // 2. Identify prunable ended tickets with no pending outbox or active effects.
-      const hasPendingOutbox = this.db.prepare("SELECT 1 FROM outbox WHERE value ->> '$.status' = 'pending' AND value ->> '$.ticketId' = ? LIMIT 1")
-      const hasActiveEffect = this.db.prepare("SELECT 1 FROM effect WHERE (kind = 'delivery' AND key = ?) OR (kind = 'launch' AND json_extract(value, '$.ticketId') = ?) LIMIT 1")
+      const hasPendingOutbox = this.stmt("SELECT 1 FROM outbox WHERE value ->> '$.status' = 'pending' AND value ->> '$.ticketId' = ? LIMIT 1")
+      const hasActiveEffect = this.stmt("SELECT 1 FROM effect WHERE (kind = 'delivery' AND key = ?) OR (kind = 'launch' AND json_extract(value, '$.ticketId') = ?) LIMIT 1")
       const allTickets = this.tickets.list()
       const prunableTicketIds = new Set<string>()
       for (const t of allTickets) {
@@ -498,7 +618,7 @@ export class Store implements Repositories {
 
       // 4. Identify prunable threads (inactive, old last_at, not protected, and zero remaining non-prunable subscriptions).
       const prunableThreadKeys = new Set<string>()
-      const threadRows = this.db.prepare('SELECT key, value FROM thread WHERE active IS NULL AND last_at < ?').all(cutoff) as { key: string; value: string }[]
+      const threadRows = this.stmt('SELECT key, value FROM thread WHERE active IS NULL AND last_at < ?').all(cutoff) as { key: string; value: string }[]
       for (const row of threadRows) {
         if (protectedThreadKeys.has(row.key)) continue
         const subs = (updatedSubscriptions.get(row.key) ?? (JSON.parse(row.value) as Thread).subscriptions)
@@ -520,13 +640,13 @@ export class Store implements Repositories {
           }
         }
       }
-      const keptThreadsWithSubs = this.db.prepare('SELECT key FROM thread').all().map(r => String(r.key)).filter(k => !prunableThreadKeys.has(k))
+      const keptThreadsWithSubs = this.stmt('SELECT key FROM thread').all().map(r => String(r.key)).filter(k => !prunableThreadKeys.has(k))
       const keptThreadSet = new Set(keptThreadsWithSubs)
 
       // 5. Identify prunable triggers (at < cutoff, not protected by kept tickets, not linked to any kept thread).
-      const linkStmt = this.db.prepare('SELECT thread FROM trigger_thread WHERE id = ?')
+      const linkStmt = this.stmt('SELECT thread FROM trigger_thread WHERE id = ?')
       const prunableTriggerIds = new Set<string>()
-      const oldTriggers = this.db.prepare('SELECT id FROM trigger WHERE at < ?').all(cutoff) as { id: string }[]
+      const oldTriggers = this.stmt('SELECT id FROM trigger WHERE at < ?').all(cutoff) as { id: string }[]
       for (const { id } of oldTriggers) {
         if (protectedTriggerIds.has(id)) continue
         const links = linkStmt.all(id) as { thread: string }[]
@@ -536,8 +656,8 @@ export class Store implements Repositories {
 
       // 6. Identify prunable decisions.
       const prunableDecisionIds = new Set<string>()
-      const decisionLinksStmt = this.db.prepare('SELECT trigger FROM decision_trigger WHERE decision = ?')
-      const oldDecisions = this.db.prepare('SELECT id, thread, kind FROM decision WHERE json_valid(value) AND at < ?').all(cutoff) as { id: string; thread: string; kind: string }[]
+      const decisionLinksStmt = this.stmt('SELECT trigger FROM decision_trigger WHERE decision = ?')
+      const oldDecisions = this.stmt('SELECT id, thread, kind FROM decision WHERE json_valid(value) AND at < ?').all(cutoff) as { id: string; thread: string; kind: string }[]
       for (const d of oldDecisions) {
         if (prunableThreadKeys.has(d.thread)) {
           prunableDecisionIds.add(d.id)
@@ -551,28 +671,51 @@ export class Store implements Repositories {
         }
       }
 
+      // 7. Identify orphaned per-thread and per-worker KV keys belonging exclusively to pruned threads and tickets.
+      const candidateKvKeys = new Set<string>()
+      for (const keyVal of prunableThreadKeys) {
+        if (keyVal.startsWith('github:')) {
+          const num = Number(keyVal.slice('github:'.length))
+          if (Number.isInteger(num) && num > 0) {
+            candidateKvKeys.add(KV.github.cursor(num))
+            candidateKvKeys.add(KV.github.ci(num))
+          }
+        } else if (keyVal.startsWith('feishu:')) {
+          candidateKvKeys.add(KV.feishu.seen(keyVal))
+          candidateKvKeys.add(KV.feishu.initialized(keyVal))
+        }
+      }
+      for (const tid of prunableTicketIds) {
+        const sessionId = `worker-${tid}`
+        candidateKvKeys.add(KV.sessions.prompts(sessionId))
+        candidateKvKeys.add(KV.sessions.worker(sessionId))
+      }
+      const hasKv = this.stmt('SELECT 1 FROM kv WHERE key = ?')
+      const prunableKvKeys = [...candidateKvKeys].filter(k => !!hasKv.get(k))
+
       const deliveredToDelete = [...prunableTicketIds].reduce((sum, tid) =>
-        sum + Number(this.db.prepare('SELECT COUNT(*) AS n FROM delivered_message WHERE session = ?').get(`worker-${tid}`)?.n ?? 0), 0)
+        sum + Number(this.stmt('SELECT COUNT(*) AS n FROM delivered_message WHERE session = ?').get(`worker-${tid}`)?.n ?? 0), 0)
       const dispositionsToDelete = [...prunableTriggerIds].filter(tid =>
-        !!this.db.prepare('SELECT 1 FROM disposition WHERE id = ?').get(tid)).length
+        !!this.stmt('SELECT 1 FROM disposition WHERE id = ?').get(tid)).length
       const outboxToDelete = options.pruneOutbox
-        ? Number(this.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE json_valid(value) AND value ->> '$.status' != 'pending' AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') < ? AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') != ''").get(cutoff)?.n ?? 0)
+        ? Number(this.stmt("SELECT COUNT(*) AS n FROM outbox WHERE json_valid(value) AND value ->> '$.status' != 'pending' AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') < ? AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') != ''").get(cutoff)?.n ?? 0)
         : 0
 
       if (!dryRun) {
-        const delTicket = this.db.prepare('DELETE FROM ticket WHERE id = ?')
-        const delDelivered = this.db.prepare('DELETE FROM delivered_message WHERE session = ?')
+        const delTicket = this.stmt('DELETE FROM ticket WHERE id = ?')
+        const delDelivered = this.stmt('DELETE FROM delivered_message WHERE session = ?')
         for (const tid of prunableTicketIds) { delTicket.run(tid); delDelivered.run(`worker-${tid}`) }
-        const delThread = this.db.prepare('DELETE FROM thread WHERE key = ?')
+        const delThread = this.stmt('DELETE FROM thread WHERE key = ?')
         for (const keyVal of prunableThreadKeys) delThread.run(keyVal)
-        const delTrig = this.db.prepare('DELETE FROM trigger WHERE id = ?')
-        const delTrigThread = this.db.prepare('DELETE FROM trigger_thread WHERE id = ?')
-        const delDisp = this.db.prepare('DELETE FROM disposition WHERE id = ?')
+        const delTrig = this.stmt('DELETE FROM trigger WHERE id = ?')
+        const delTrigThread = this.stmt('DELETE FROM trigger_thread WHERE id = ?')
+        const delDisp = this.stmt('DELETE FROM disposition WHERE id = ?')
         for (const id of prunableTriggerIds) { delTrig.run(id); delTrigThread.run(id); delDisp.run(id) }
-        const delDec = this.db.prepare('DELETE FROM decision WHERE id = ?')
+        const delDec = this.stmt('DELETE FROM decision WHERE id = ?')
         for (const id of prunableDecisionIds) delDec.run(id)
+        for (const k of prunableKvKeys) this.delete(k)
         if (options.pruneOutbox) {
-          this.db.prepare("DELETE FROM outbox WHERE json_valid(value) AND value ->> '$.status' != 'pending' AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') < ? AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') != ''").run(cutoff)
+          this.stmt("DELETE FROM outbox WHERE json_valid(value) AND value ->> '$.status' != 'pending' AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') < ? AND COALESCE(value ->> '$.dropped.at', value ->> '$.queuedAt', '') != ''").run(cutoff)
         }
       }
 
@@ -588,9 +731,15 @@ export class Store implements Repositories {
           deliveredMessages: deliveredToDelete,
           outbox: outboxToDelete,
           prunedSubscriptions,
+          kvKeys: prunableKvKeys.length,
         },
       }
     })
+    if (!dryRun) {
+      this.db.exec('PRAGMA optimize')
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE)')
+    }
+    return report
   }
 }
 export { key, threadKey }

@@ -208,7 +208,7 @@ export class Settings {
         entry.set({ state: 'paused', detail: 'Sync disabled', at: now() })
       }
     }
-    if (old.executor.maxWorkers !== settings.executor.maxWorkers) this.host.executorChanged?.()
+    if (block === 'executor' || old.executor.maxWorkers !== settings.executor.maxWorkers) this.host.executorChanged?.()
     // Rewrite worker command shims immediately when `blockedCommands` changes.
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
