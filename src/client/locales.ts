@@ -34,7 +34,7 @@ const TEXT = {
   settingsUnconfigured: ['尚未连接仓库', 'Connect your repository'],
   settingsRepositoryHint: ['一个仓库，一个清晰的工作空间。', 'A single place for your repository and its agent.'],
   settingsUsageTitle: ['今日用量', 'Usage today'],
-  settingsUsageTokens: ['已记录 {tokens} 个 Token', '{tokens} recorded tokens'],
+  settingsUsageTokens: ['{tokens} 个 Token', '{tokens} tokens'],
   settingsUsageCalls: ['{calls} 次模型调用', '{calls} model calls'],
   settingsUsageLimit: ['每日 Token 限额已使用 {percent}%', '{percent}% of daily token limit'],
   settingsUsageReset: ['每日限额按 UTC 午夜重置。', 'Daily limits reset at midnight UTC.'],

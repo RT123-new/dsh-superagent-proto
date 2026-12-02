@@ -397,7 +397,11 @@ describe('Workstream 3: EventBus SSE streaming & HMAC GitHub webhook intake', ()
     // Real HTTP server SSE test
     const controller = new AbortController()
     let registered: ((req: unknown, res: unknown) => Promise<void>) | undefined
-    const server = createServer((req, res) => { void registered?.(req, res) })
+    const streamFinished = Promise.withResolvers<void>()
+    const server = createServer((req, res) => {
+      const handling = registered?.(req, res)
+      if (req.headers['x-orchestrator-request'] === '1') void handling?.then(streamFinished.resolve, streamFinished.reject)
+    })
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const port = (server.address() as AddressInfo).port
     const ctx = { webServer: { host: '127.0.0.1', port, register: (r: { handler: typeof registered }) => { registered = r.handler; return () => {} } } }
@@ -453,7 +457,9 @@ describe('Workstream 3: EventBus SSE streaming & HMAC GitHub webhook intake', ()
       await readUntil('event: budget')
       controller.abort()
       await reader.cancel().catch(() => {})
-      await new Promise(r => setTimeout(r, 30))
+      // Client cancellation resolves locally before the server necessarily observes the socket close.
+      // Await the real handler's cleanup, within the unchanged test timeout, rather than a wall-clock guess.
+      await streamFinished.promise
       expect(bus.clientCount()).toBe(0)
     } finally {
       disposeHttp()

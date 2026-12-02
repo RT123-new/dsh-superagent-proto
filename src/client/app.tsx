@@ -67,17 +67,19 @@ function Result({ name, open, children }: { name: ReactNode; open: (() => void) 
     <div className="dt-row-meta">{children}</div>
   </div></li>
 }
-function SearchResults({ result, query, onClose }: { result: SearchView; query: string; onClose: () => void }) {
+function SearchResults({ result, query, onNavigate, onDismiss }: {
+  result: SearchView; query: string; onNavigate: () => void; onDismiss: () => void
+}) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
   const empty = !result.items.length && !result.threads.length && !result.tickets.length
   const counts = { tickets: result.tickets.length, threads: result.threads.length, items: result.items.length }
-  const go = (route: Route) => () => { onClose(); navigate(route) }
+  const go = (route: Route) => () => { onNavigate(); navigate(route) }
   return <div className="dt-search-results" role="region" aria-label={t('searchLabel')}>
     <div className="dt-search-head">
       <span className="dt-hint">{empty ? t(setup?.accounts?.feishu ? 'searchNone' : 'searchNoneGithub')
         : t(result.items.length >= 20 ? 'searchFoundCapped' : 'searchFound', counts)}</span>
-      <Button variant="ghost" size="sm" icon={<Icon name="close" size={14} />} aria-label={t('close')} onClick={onClose} />
+      <Button variant="ghost" size="sm" icon={<Icon name="close" size={14} />} aria-label={t('close')} onClick={onDismiss} />
     </div>
     {!empty && <ul className="dt-list">
       {result.tickets.map(ticket => <Result key={ticket.id} name={<Highlight text={ticket.title} query={query} />}
@@ -122,6 +124,11 @@ function Header({ masterId }: { masterId: string | undefined }) {
   const latest = useRef(0)
   const show = (value?: { query: string; value: SearchView }) => { latest.current++; setResult(value); setSearching(false) }
   const search = useRef<HTMLFormElement>(null)
+  const dismissSearch = () => {
+    show()
+    // Explicit dismissal returns keyboard users to the query; selecting a result or leaving the form does not.
+    search.current?.querySelector<HTMLInputElement>('input[type="search"]')?.focus()
+  }
   useEffect(() => {
     if (!result && !searching) return
     const close = (event: PointerEvent) => { if (!search.current?.contains(event.target as Node)) show() }
@@ -150,7 +157,7 @@ function Header({ masterId }: { masterId: string | undefined }) {
     </div>
     <div className="dt-toolbar">
       <form ref={search} className="dt-search" role="search" aria-busy={searching} onSubmit={submit}
-        onKeyDown={event => { if (event.key === 'Escape') show() }}
+        onKeyDown={event => { if (event.key === 'Escape' && (result || searching)) { event.preventDefault(); dismissSearch() } }}
         onBlur={event => {
           const next = event.relatedTarget as Node | null
           if (next && !search.current?.contains(next)) show()
@@ -160,7 +167,7 @@ function Header({ masterId }: { masterId: string | undefined }) {
         <Button type="submit" className="dt-search-submit" size="sm" variant="ghost" disabled={!query.trim()}
           aria-disabled={searching || undefined} aria-label={t('searchLabel')} icon={<Icon name="chevron-right" />} />
         {searching && <div className="dt-search-progress" role="status">{t('searchPending')}</div>}
-        {result && <SearchResults result={result.value} query={result.query} onClose={() => { show() }} />}
+        {result && <SearchResults result={result.value} query={result.query} onNavigate={() => { show() }} onDismiss={dismissSearch} />}
       </form>
       <Button variant="ghost" size="sm" icon={<Icon name="question" />} aria-label={t('glossary')} title={t('glossary')} aria-haspopup="dialog"
         onClick={() => setGlossary(true)} />

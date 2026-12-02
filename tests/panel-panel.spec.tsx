@@ -91,3 +91,22 @@ it('shows the answer to the latest search only', async () => {
   await act(async () => { release() }); await settle()
   expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
 })
+
+
+it.each(['close', 'escape'] as const)('returns focus from the search popup to the query on %s dismissal', async method => {
+  await mount(en)
+  const input = field<HTMLInputElement>(en.searchLabel)
+  await type(input, 'nothing')
+  await act(async () => { input.closest('form')!.requestSubmit() }); await settle()
+  const close = document.querySelector<HTMLButtonElement>('.dt-search-head button')!
+  await act(async () => { close.focus() })
+  expect(document.activeElement).toBe(close)
+  if (method === 'close') await click(close)
+  else {
+    await act(async () => { close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    await settle()
+  }
+  expect(document.querySelector('.dt-search-results')).toBeNull()
+  expect(document.activeElement).toBe(input)
+  expect(input.value).toBe('nothing')
+})

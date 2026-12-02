@@ -43,8 +43,8 @@ function UsageSummary() {
       {percent !== undefined && <span className={percent >= 100 ? 'dt-usage-exceeded' : undefined}>
         {t('settingsUsageLimit', { percent })}</span>}</div>
     {data ? <>
-      <p className="dt-usage-total">{t('settingsUsageTokens', { tokens: data.today.tokens.toLocaleString(t('lang')) })}</p>
-      <p className="dt-hint">{t('settingsUsageCalls', { calls: data.today.calls.toLocaleString(t('lang')) })}</p>
+      <div className="dt-usage-readout"><p className="dt-usage-total">{t('settingsUsageTokens', { tokens: data.today.tokens.toLocaleString(t('lang')) })}</p>
+        <p className="dt-hint">{t('settingsUsageCalls', { calls: data.today.calls.toLocaleString(t('lang')) })}</p></div>
       {percent !== undefined ? <meter className="dt-usage-meter" min={0} max={100} value={Math.min(100, percent)}
         aria-label={t('dailyTokenLimitLabel')} aria-valuetext={t('settingsUsageLimit', { percent })} />
         : <p className="dt-hint">{t('settingsUsageNoLimit')}</p>}
@@ -64,9 +64,6 @@ function UsageSummary() {
 export function SettingsHome({ state }: { state: StateView }) {
   const { t } = usePanel()
   return <div className="dt-settings-hub">
-    <div className="dt-workspace-identity"><span className="dt-identity-icon"><Icon name="pull" size={24} /></span>
-      <div><span className="dt-hint">{t('settingsRepository')}</span>
-        <p>{state.setup.accounts?.repository ?? t('settingsUnconfigured')}</p></div></div>
     <UsageSummary />
     <PreferenceGroup title={t('preferencesGroup')}>
       <PreferenceRow title={t('settingsConnections')} hint={t('settingsConnectionsHint')} icon={<NavigationIcon name="source" />}
@@ -79,7 +76,8 @@ export function SettingsHome({ state }: { state: StateView }) {
     <PreferenceGroup title={t('preferencesAdvanced')}>
       <PreferenceRow title={t('settingsAdmin')} hint={t('settingsAdminHint')} icon={<NavigationIcon name="admin" />} route={ADMIN_HOME} />
     </PreferenceGroup>
-    <p className="dt-hub-footnote">{t('settingsHostPreferences')}</p>
+    <div className="dt-hub-footer"><p className="dt-hub-footnote">{t('settingsRepository')}: {state.setup.accounts?.repository ?? t('settingsUnconfigured')}</p>
+      <p className="dt-hub-footnote">{t('settingsHostPreferences')}</p></div>
   </div>
 }
 

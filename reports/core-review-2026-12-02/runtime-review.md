@@ -53,3 +53,15 @@ Reviewed the persistence agent's delivery, outbox, effect-settlement and unknown
 ## Next most valuable evaluation
 
 Complete the combined exact-commit gate first. Then run one bounded installed-host trial covering a signed Source-disabled webhook, two concurrent CI workflows with a stale success delivery, and a managed child session with metrics disabled and a small token cap. The expected result is no disabled-source mutation, no false aggregate CI recovery, and child usage included in the owning ticket's observed budget. Any opposite result falsifies the corresponding integration claim even if unit tests are green.
+
+## Final CI whitespace follow-up
+
+PR #8's final CI passed tests/build but reported the accumulated stack's whitespace gate failure (run `46831945853`, job `143290946993`, as reported by the coordinating agent). At local commit `66e442ec5c5d7914c185caa5d6693d462a4f7243`, `git diff --check origin/main HEAD` reproduced it with exit 2: 135 trailing-whitespace or blank-EOF violations across 105 inherited files. No client source file was affected.
+
+Normalized only the reported trailing spaces and extra blank EOF lines. Almost all affected files are historical evidence logs/reports; substantive evidence and failure/pass results are unchanged. The four whitespace-only lines in the tracked browser-harness bundle are blank separators inside Zod's generated-JavaScript compiler templates, between statements, not user-visible text or meaningful string data. One test file had an extra blank EOF line. The targeted `git diff --ignore-all-space --ignore-blank-lines --exit-code` check returned 0 for all 105 normalized files, and `git diff --check origin/main` returned 0 for the resulting worktree. The committed-HEAD gate must be re-run after these changes are committed. No gate exemptions, threshold changes, or full test reruns were made for this whitespace-only repair.
+
+## Final SSE test synchronization
+
+The combined check after browser fixes reported 1,994 passing tests, two skips and one failure: the real-HTTP SSE test expected zero subscribers after sleeping 30 milliseconds following client cancellation, but observed one. The unchanged focused test passed in isolation. Client `reader.cancel()` completion does not establish that the server has received its socket-close event, so the fixed delay was an invalid synchronization assumption under concurrent work.
+
+Changed only that test to capture and await the authorized SSE handler's actual completion before asserting the same exact zero-subscriber condition. A handler that never cleans up still fails under the unchanged normal test timeout. No production code, delay threshold, assertion, or gate was weakened. Focused verification of `scalability-and-capabilities` and `review-runtime-webhook-sse` passed all 24 tests; typecheck and whitespace checks also passed. The coordinator reruns the mandatory combined check on the final frozen source.

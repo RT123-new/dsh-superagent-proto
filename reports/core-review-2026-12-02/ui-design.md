@@ -2,7 +2,7 @@
 
 ## Implemented outcome
 
-The actual React panel now has five primary destinations: **Overview, Work, Inbox, Settings, and Admin**. Settings opens a stable home with a real repository identity, recorded daily usage, and large grouped navigation rows. Advanced diagnostics, decision history, prompts, deployment, backups, and cleanup are reached through Admin. Existing source/evaluation/settings routes still work and select the correct parent destination; the original form controls, saves, confirmations, revision handling, search, and session links remain in place.
+The actual React panel now has five primary destinations: **Overview, Work, Inbox, Settings, and Admin**. Settings opens a stable home with recorded daily usage and large grouped navigation rows; the full repository identity is retained in its footer. Advanced diagnostics, decision history, prompts, deployment, backups, and cleanup are reached through Admin. Existing source/evaluation/settings routes still work and select the correct parent destination; the original form controls, saves, confirmations, revision handling, search, and session links remain in place.
 
 Admin is an information-architecture grouping. This change does not introduce a distinct admin identity, role, authentication flow, or authorization boundary. Existing backend access controls continue to apply.
 
@@ -88,13 +88,14 @@ Completed checks:
 - **153 tests passed across 14 client/regression files** after the grouped navigation, unknown-price presentation, and Deployment draft fix. This includes search, glossary, deep links, all existing source/eval/execution/settings/prompts/deployment behaviors, and bilingual dictionaries.
 - **15 tests passed across the two maintenance/Deployment suites** after the final explicit-zero cleanup fix. These assert preview request, zero-day confirmation wording, absence of mutation before confirmation, and confirmed request in both English and Chinese.
 - The final style and metrics-state correction passed **18 tests across three files**, including the unchanged CSS uniqueness/used-class gates, the real Runtime/HTTP metrics contract, and rendered Admin state tests. Duplicate CSS selectors were consolidated into their final declarations; a source-text assertion tied to the old overview location was replaced by real rendered behavior.
-- The initial and subsequent TypeScript checks passed. Root is running the repository-wide final gate against the frozen combined changes; that result belongs in the overall review report.
+- The initial and subsequent TypeScript checks passed. The final repository-wide gate passed; its precise result is recorded in the overall review report.
 - `tests/ui-redesign.spec.tsx` adds thirteen focused cases (including locale parameterization): real grouped destinations; legacy route preservation; keyboard navigation and associated panel semantics; actual/over-limit usage; failed usage retry; unknown budget and Ticket costs; Admin diagnostic retry, and distinct instrumentation-off versus snapshot-failed states in both languages.
 - Existing navigation tests were updated to follow the visible Settings/Admin homes. Assertions for persistence, saving, pause/retry, and confirmation behavior were retained. A new Deployment regression proves navigation and remount recovery, no implicit save, and explicit discard.
 
-Not yet established in this agent's run:
+Final browser follow-up:
 
-- No visual browser pass, measured contrast audit, mobile device test, or screenshot pixel comparison is claimed here. Root's browser verification is a separate step; cloud preview access was not available at the time this report was written.
+- After explicit user authorization for local Playwright, the actual component preview passed 12 final layout cases, light/dark usage error and unknown-price states, and the documented interaction checks. The minimum of seven sampled text surfaces per theme was 5.15:1. Source and implementation were inspected in both full-view and focused comparison inputs. See the project-root `design-qa.md` and [browser-evidence.json](browser-evidence.json) for exact scope, fingerprints, capture dimensions, and remaining limits.
+- Browser QA found and fixed a zero-width glyph-relative heading cap and Search dismissal losing focus. The final mobile summary is more compact, with the duplicate repository identity moved to the footer. These repairs passed 31 focused client tests and were included in the final repository gate of 1,995 passing tests and two optional skips.
 - CSS implements responsive layouts, minimum targets, focus treatments, and reduced motion, but unit tests do not prove that every host theme or pane size renders correctly.
 - No claim is made that the visual changes improve completion speed or reduce errors. A small task-based evaluation is the next useful experiment: find usage limits, configure a source, inspect a failed task, and locate backups, comparing task completion and navigation errors with the prior panel.
 

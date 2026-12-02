@@ -411,7 +411,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-capacity-fill[data-over='true'] { background: var(--dsw-alias-state-warn-primary); }
 /* Measured performance: clear comparisons with the full evidence one disclosure away. */
 .dt-metrics-workbench { padding-top: 32px; border-top: 1px solid var(--dsw-alias-border-l3); min-width: 0; }
-.dt-metrics-scope { display: grid; gap: 8px; max-width: 80ch; }
+.dt-metrics-scope { display: grid; gap: 8px; max-width: 48rem; }
 .dt-metrics-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, .8fr); gap: 48px; padding: 16px 0 24px; }
 .dt-metrics-workbench h3 { margin: 0 0 10px; font-size: var(--dt-text-body); line-height: 1.5; font-weight: 650; }
 .dt-latency-rank { min-width: 0; }
@@ -514,15 +514,11 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-main:focus-visible { outline: 2px solid var(--dt-accent); outline-offset: 6px; }
 .dt-workspace-heading { display: flex; flex-direction: column; min-width: 0; gap: 10px; margin: 0 0 4px; }
 .dt-workspace-heading h1 { margin: 0; overflow-wrap: anywhere; font-size: 36px; line-height: 1.15; font-weight: 650; letter-spacing: -.04em; color: var(--dt-ink); }
-.dt-workspace-heading p { margin: 0; font-size: 16px; line-height: 1.55; max-width: 62ch; color: var(--dt-muted); text-wrap: pretty; }
+.dt-workspace-heading p { margin: 0; width: 100%; min-width: 0; font-size: 16px; line-height: 1.55; max-width: 38rem; color: var(--dt-muted); text-wrap: pretty; }
 .dt-hub-back { margin: -16px 0 -16px -12px; }
 .dt-hub-back .dt-btn { color: var(--dt-muted); font-weight: 450; }
 .dt-settings-hub { display: grid; gap: 28px; width: 100%; max-width: 760px; align-self: center; }
 .dt-main:has(> .dt-settings-hub) > .dt-workspace-heading, .dt-main:has(> .dt-settings > .dt-settings-hub) > .dt-workspace-heading { max-width: 760px; width: 100%; align-self: center; }
-.dt-workspace-identity { display: flex; align-items: center; gap: 16px; padding: 0 4px; min-width: 0; }
-.dt-identity-icon { display: grid; place-items: center; width: 48px; height: 48px; flex: none; border: 1px solid var(--dt-line); border-radius: 16px; color: var(--dt-ink); }
-.dt-workspace-identity > div { min-width: 0; }
-.dt-workspace-identity p { margin: 2px 0 0; font-size: 18px; font-weight: 550; overflow-wrap: anywhere; }
 .dt-preference-section { display: grid; gap: 10px; min-width: 0; }
 .dt-preference-section > h2 { margin: 0 0 0 22px; color: var(--dt-muted); font-size: 14px; font-weight: 500; line-height: 1.5; }
 .dt-preference-group { padding: 0 24px; margin: 0; list-style: none; background: var(--dt-surface); border-radius: var(--dt-radius-group); }
@@ -541,18 +537,20 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-preference-hint { font-size: 14px; line-height: 1.5; color: var(--dt-muted); overflow-wrap: anywhere; }
 .dt-preference-value { font-size: 14px; color: var(--dt-muted); text-align: right; }
 .dt-preference-chevron { flex: none; display: inline-flex; color: var(--dt-muted); }
-.dt-hub-footnote { margin: -4px 22px 0; font-size: 14px; line-height: 1.6; color: var(--dt-muted); }
-.dt-usage-summary { display: grid; gap: 8px; padding: 24px 28px 10px; border-radius: var(--dt-radius-group); background: var(--dt-surface); }
+.dt-hub-footer { display: grid; gap: 8px; }
+.dt-hub-footnote { margin: 0 22px; font-size: 14px; line-height: 1.6; color: var(--dt-muted); overflow-wrap: anywhere; }
+.dt-usage-summary { display: grid; gap: 6px; padding: 20px 28px 8px; border-radius: var(--dt-radius-group); background: var(--dt-surface); }
 .dt-usage-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px 16px; }
 .dt-usage-heading h2 { margin: 0; font-size: 18px; font-weight: 500; }
 .dt-usage-heading > span { font-size: 14px; color: var(--dt-muted); }
 .dt-usage-heading > .dt-usage-exceeded { color: var(--dsw-alias-state-warn-primary); }
+.dt-usage-readout { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
 .dt-usage-total { margin: 2px 0 0; font-size: 26px; line-height: 1.35; font-weight: 600; letter-spacing: -.035em; }
 .dt-usage-meter { width: 100%; height: 10px; margin: 10px 0 4px; border: 0; border-radius: 999px; background: var(--dt-line); accent-color: var(--dt-accent); }
 .dt-usage-meter::-webkit-meter-bar { background: var(--dt-line); border: 0; border-radius: 999px; }
 .dt-usage-meter::-webkit-meter-optimum-value { background: var(--dt-accent); border-radius: 999px; }
 .dt-usage-meter::-moz-meter-bar { background: var(--dt-accent); border-radius: 999px; }
-.dt-usage-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; margin-top: 12px; border-top: 1px solid var(--dt-line); }
+.dt-usage-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; margin-top: 8px; border-top: 1px solid var(--dt-line); }
 .dt-usage-actions > .dt-btn { color: var(--dt-accent); justify-content: flex-start; padding-inline: 0; }
 .dt-summary-loading { display: grid; gap: 10px; padding: 10px 0; }
 .dt-summary-loading span { display: block; width: 70%; height: 22px; border-radius: 6px; background: var(--dt-line); }
@@ -571,7 +569,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-card-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 20px; font-weight: 600; }
 .dt-field { display: flex; flex-direction: column; font-size: var(--dt-text-sm); line-height: 20px; min-width: 0; gap: 8px; }
 .dt-field-head, .dt-switch-row { font-size: 14px; color: var(--dt-ink); }
-.dt-form .dt-hint { max-width: 74ch; }
+.dt-form .dt-hint { max-width: 44rem; }
 .dt-input, .dt-select, .dt-textarea { border-color: var(--dt-line); border-radius: var(--dt-radius-control); background: var(--dt-canvas); }
 .dt-input, .dt-select { min-height: 44px; }
 .dt-input:focus-within { border-color: var(--dt-line); outline: 2px solid var(--dt-accent); outline-offset: 2px; }
@@ -652,7 +650,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
   .dt-preference-title { font-size: 18px; }
   .dt-preference-hint { font-size: 14px; }
   .dt-preference-value { display: none; }
-  .dt-usage-summary { padding: 22px 24px 10px; }
+  .dt-usage-summary { padding: 20px 24px 8px; }
   .dt-usage-total { font-size: 24px; }
   .dt-usage-heading > span { font-size: 13px; }
   .dt-overview-admin { flex-direction: column; align-items: flex-start; padding: 24px; gap: 12px; }

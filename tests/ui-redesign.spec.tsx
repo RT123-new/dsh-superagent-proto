@@ -67,7 +67,7 @@ it('shows actual recorded usage above the token limit and clamps only the meter 
   server.budget.today.tokens = 1350
   at({ page: 'settings' })
   await mount(en)
-  expect(text()).toContain('1,350 recorded tokens')
+  expect(text()).toContain('1,350 tokens')
   expect(text()).toContain('135% of daily token limit')
   const meter = document.querySelector('meter')!
   expect(meter.value).toBe(100)
@@ -85,7 +85,7 @@ it('can retry unavailable usage without replacing it with fabricated zeros', asy
   expect(document.querySelector('.dt-usage-total')).toBeNull()
   server.downPaths = []
   await click(en.retry)
-  expect(text()).toContain('1,200 recorded tokens')
+  expect(text()).toContain('1,200 tokens')
   expect(text()).not.toContain(en.settingsUsageUnavailable)
 })
 
