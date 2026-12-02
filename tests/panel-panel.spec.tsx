@@ -40,12 +40,12 @@ it('returns to the exact page after a remount of the main panel', async () => {
   await mount()
   await click('修复回归')
   await remount()
-  expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
+  expect(document.querySelector('.dt-page-title h1')?.textContent).toBe('修复回归')
 })
 
 it('shows domain terms in the interface language only and lists both languages in the (?) glossary', async () => {
   await mount(en)
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Source', 'Trigger', 'Eval', 'Execution', 'Settings'])
+  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Work', 'Inbox', 'Settings', 'Admin'])
   await click('Glossary')
   const dialog = document.querySelector('[role="dialog"]')!
   const row = [...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Ticket'))!
@@ -90,4 +90,23 @@ it('shows the answer to the latest search only', async () => {
   expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
   await act(async () => { release() }); await settle()
   expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
+})
+
+
+it.each(['close', 'escape'] as const)('returns focus from the search popup to the query on %s dismissal', async method => {
+  await mount(en)
+  const input = field<HTMLInputElement>(en.searchLabel)
+  await type(input, 'nothing')
+  await act(async () => { input.closest('form')!.requestSubmit() }); await settle()
+  const close = document.querySelector<HTMLButtonElement>('.dt-search-head button')!
+  await act(async () => { close.focus() })
+  expect(document.activeElement).toBe(close)
+  if (method === 'close') await click(close)
+  else {
+    await act(async () => { close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    await settle()
+  }
+  expect(document.querySelector('.dt-search-results')).toBeNull()
+  expect(document.activeElement).toBe(input)
+  expect(input.value).toBe('nothing')
 })

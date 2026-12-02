@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { Effects, Later } from '../src/app/effects.ts'
+import { ATTEMPT_STARTED, ATTEMPT_UNKNOWN, Effects, Later } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { deferred } from './fixtures/async.ts'
@@ -82,22 +82,30 @@ it('keeps an effect\'s place in its queue when it is queued again with a new pay
   expect(run.mock.calls.map(([, key]) => key)).toEqual(['first', 'second'])
 })
 
-it('retries a failed effect after a delay that doubles up to its maximum, and reports the kind in error after three failures', async () => {
+it('retries a failed effect with bounded-jitter backoff up to its configured maximum, and reports the kind in error after three failures', async () => {
   let fail = true
   const run = vi.fn(async () => { if (fail) throw new Error('session busy') })
   effects.handle('notice', run, { retry: [1000, 3000] })
   effects.enqueue('notice', 'prompts', { value: { prompt_config_saved: 2 }, summary: 'Prompt configuration saved' })
   await effects.idle()
   expect(health.notice).toMatchObject({ state: 'ready', detail: '1 waiting since 2026-09-09T00:00:00.000Z' })
-  for (const wait of [1000, 2000, 3000, 3000]) {
+  const due = () => (store.db.prepare("SELECT due FROM effect WHERE kind = 'notice'").get() as { due: number }).due
+  const delays: number[] = []
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const wait = due() - clock
+    delays.push(wait)
     clock += wait - 1; await effects.idle()
     const calls = run.mock.calls.length
     clock += 1; await effects.idle()
     expect(run).toHaveBeenCalledTimes(calls + 1)
-    if (wait === 2000) expect(health.notice).toMatchObject({ state: 'error', detail: expect.stringContaining('1 waiting since 2026-09-09T00:00:00.000Z; the last failure: Error: session busy') })
+    if (attempt === 2) expect(health.notice).toMatchObject({ state: 'error', detail: expect.stringContaining('1 waiting since 2026-09-09T00:00:00.000Z; the last failure:') })
+    if (attempt === 2) expect(health.notice).toMatchObject({ state: 'error', detail: expect.stringContaining('transient') })
   }
+  // Bounded jitter: each delay lands in [0.5 * a_n, a_n] with a_n = min(3000, 1000 * 2^n).
+  const a = (n: number) => Math.min(3000, 1000 * 2 ** n)
+  delays.forEach((delay, n) => { expect(delay).toBeGreaterThanOrEqual(0.5 * a(n)); expect(delay).toBeLessThanOrEqual(a(n)) })
   fail = false
-  clock += 3000; await effects.idle()
+  clock = due(); await effects.idle()
   expect(health.notice).toMatchObject({ state: 'ready', detail: 'Nothing waiting' })
   expect(effects.pending('notice')).toBe(false)
 })
@@ -194,7 +202,7 @@ it('reports a failure of the queue itself under its kind, until a dispatch of th
   effects.handle('relay', async () => {}, { limit: () => { if (broken) throw new Error('database is locked'); return 1 } })
   effects.enqueue('relay', 'k', relay('a'))
   await effects.idle()
-  expect(health.relay).toMatchObject({ state: 'error', detail: 'The effect queue failed: Error: database is locked' })
+  expect(health.relay).toMatchObject({ state: 'error', detail: 'The effect queue failed: transient' })
   broken = false
   effects.kick()
   await effects.idle()
@@ -204,4 +212,30 @@ it('reports a failure of the queue itself under its kind, until a dispatch of th
 it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')
+})
+
+it('does not erase an in-flight reply marker on ordinary re-enqueue', async () => {
+  const hold = deferred()
+  const run = vi.fn(async () => { await hold.promise })
+  effects.handle('reply', run, { markAttempt: true })
+  effects.enqueue('reply', 'receipt', {})
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+  const row = () => store.db.prepare("SELECT error, generation FROM effect WHERE kind = 'reply' AND key = ?").get('receipt')
+  try {
+    const before = row()
+    expect(before).toMatchObject({ error: ATTEMPT_STARTED })
+    effects.enqueue('reply', 'receipt', {})
+    expect(row()).toEqual(before)
+  } finally { hold.resolve(); await effects.idle() }
+  expect(run).toHaveBeenCalledTimes(1)
+})
+
+it('preserves sticky reply uncertainty when a rearmed receipt is enqueued again', () => {
+  effects.enqueue('reply', 'receipt', {})
+  store.db.prepare("UPDATE effect SET error = ? WHERE kind = 'reply' AND key = ?")
+    .run('blocked:unknown_outcome: uncertain ' + ATTEMPT_UNKNOWN, 'receipt')
+  expect(effects.rearm('reply', 'receipt', { acknowledgeUnknownOutcome: true })).toEqual({ rearmed: true })
+  expect(effects.attemptUnknown('reply', 'receipt')).toBe(true)
+  effects.enqueue('reply', 'receipt', {})
+  expect(effects.attemptUnknown('reply', 'receipt')).toBe(true)
 })

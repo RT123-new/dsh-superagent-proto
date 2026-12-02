@@ -158,8 +158,10 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
  */
 export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false): Promise<void> {
   const failures: unknown[] = []
-  await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
   const agent = ctx.agents.get(sessionId as SessionId)
-  if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
+  await Promise.all([
+    killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) }),
+    agent ? stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) }) : Promise.resolve(),
+  ])
   if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
 }

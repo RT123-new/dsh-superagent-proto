@@ -15,8 +15,8 @@ import { Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './wi
 export function EvalStatus({ filter, window, paused }: { filter: DecisionFilter; window: '24h' | undefined; paused: boolean }) {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(30)
-  const { data, error } = usePoll(() => call('GET decisions', { query: { limit, kind: DECISION_KINDS[filter],
-    ...window ? { window } : {} } }), [filter, limit, window])
+  const { data, error, stale } = usePoll(() => call('GET decisions', { query: { limit, kind: DECISION_KINDS[filter],
+    ...window ? { window } : {} } }), [filter, limit, window], { resetKey: `${filter}:${window ?? ''}` })
   const show = (key: DecisionFilter, last24h: boolean) => navigate({ page: 'eval', query: { ...key === 'work' ? {} : { filter: key },
     ...last24h ? { window: '24h' } : {} } }, true)
   return <>
@@ -34,7 +34,7 @@ export function EvalStatus({ filter, window, paused }: { filter: DecisionFilter;
     <LoadState error={error} loading={!data} />
     {data && (data.items.length ? <ul className="dt-list">{data.items.map(decision => <DecisionLine key={decision.id}
       decision={decision} />)}</ul> : <Hint>{t('none')}</Hint>)}
-    {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 30)} />}
+    {data?.next_offset != null && !stale && <LoadMore onMore={() => setLimit(limit + 30)} />}
   </>
 }
 
@@ -118,17 +118,19 @@ function AdmissionTable({ rows, labels, table, explicit, onChange }: {
   }
   return <Section title={t('admission')} hint={t('admissionHint')}>
     <Hint>{explicit}</Hint>
-    <table className="dt-table dt-admission">
-      <thead>
-        <tr><th rowSpan={2}>{t('admissionScope')}</th><th>{t('admissionListed')}</th><th colSpan={2}>{t('admissionUnlisted')}</th></tr>
-        <tr><th>{t('admissionUnaddressed')}</th><th>{t('admissionAddressed')}</th><th>{t('admissionUnaddressed')}</th></tr>
-      </thead>
-      <tbody>{rows.map(row => <tr key={row.id}>
-        <td className="dt-admission-scope">{name(row)}<small>{localized(t, row.note)}</small></td>
-        {CELLS.map(cell => row.cells[cell] ? select(row, cell) : <td key={cell} className="dt-admission-na"
-          aria-label={t('admissionNotReceived')}>—</td>)}
-      </tr>)}</tbody>
-    </table>
+    <div className="dt-metrics-scroll" tabIndex={0}>
+      <table className="dt-table dt-admission">
+        <thead>
+          <tr><th rowSpan={2}>{t('admissionScope')}</th><th>{t('admissionListed')}</th><th colSpan={2}>{t('admissionUnlisted')}</th></tr>
+          <tr><th>{t('admissionUnaddressed')}</th><th>{t('admissionAddressed')}</th><th>{t('admissionUnaddressed')}</th></tr>
+        </thead>
+        <tbody>{rows.map(row => <tr key={row.id}>
+          <td className="dt-admission-scope">{name(row)}<small>{localized(t, row.note)}</small></td>
+          {CELLS.map(cell => row.cells[cell] ? select(row, cell) : <td key={cell} className="dt-admission-na"
+            aria-label={t('admissionNotReceived')}>—</td>)}
+        </tr>)}</tbody>
+      </table>
+    </div>
     <Hint>{t('admissionFootnote')}</Hint>
   </Section>
 }
@@ -153,7 +155,18 @@ function PolicyBlock() {
     && target.closest('.dt-rules')) setExpanded(new Set(policy.rules.map(rule => rule.id))) }
   const part = (id: string) => (policy.sources[id] ?? { allowed: [] }) as Part
   const add = () => insert({ id: crypto.randomUUID(), name: '', enabled: true, instruction: '' }, policy.rules.length)
-  return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}
+  return <form className="dt-form dt-block" onSubmit={event => {
+    const collapsedInvalid = policy.rules.filter(rule => !expanded.has(rule.id) && (!rule.name.trim() || !rule.instruction.trim()))
+    if (collapsedInvalid.length > 0) {
+      event.preventDefault()
+      setExpanded(prev => new Set([...prev, ...collapsedInvalid.map(rule => rule.id)]))
+      const form = event.currentTarget
+      requestAnimationFrame(() => { if (form.isConnected) form.reportValidity?.() })
+      return
+    }
+    if (event.defaultPrevented) return
+    void draft.submit(event)
+  }}
     onInvalidCapture={event => reveal(event.target)}>
     <Fields disabled={draft.busy}>
       <h2 className="dt-block-title">{t('term.policy')}<InfoTip text={t('policyIntro')} /></h2>

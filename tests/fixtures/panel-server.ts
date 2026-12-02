@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
+import type { Api, ApiResponse, BlockedEffect, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
 import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
@@ -89,6 +89,7 @@ export interface PanelServer {
   joinError?: string
   settings: Settings; revisions: Record<string, number>
   prompts: PromptsView
+  blockedEffects: BlockedEffect[]
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   threads: ThreadRow[]
   threadPages: (key: string, query: { before?: string; around?: string }) => ThreadPageView | undefined
@@ -102,12 +103,17 @@ export interface PanelServer {
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
   down: boolean
+  /** Path substrings that fail with 503 while the rest of the API stays healthy (targeted endpoint failure). */
+  downPaths: string[]
   /** Count of responses not yet consumed by the client. */
   pending: number
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  unavailable: Array<{ decisionId: string; thread?: ThreadRow; triggerId: string }>
+  budget: ApiResponse<'GET budget'>
+  metricsState?: ApiResponse<'GET overview'>['metricsState']
 }
 export let server: PanelServer
 
@@ -180,6 +186,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
   const { problem, feishuProblem } = server.setup
   const setup = problem ?? feishuProblem
   return {
+    ...server.metricsState ? { metricsState: server.metricsState } : {},
     problems: [...setup ? [{ kind: 'setup' as const, ...setup }] : [],
       ...KINDS.some(kind => server.settings.sources[kind.kind]?.enabled !== false) ? [] : [{ kind: 'no-source' as const }],
       ...feishuProblem || server.settings.sources.feishu?.enabled === false ? [] : [{ kind: 'source-error' as const, source: { id: 'feishu',
@@ -187,7 +194,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
         health: { name: 'feishu', state: 'error' as const, detail: 'socket closed' } } }],
       ...server.threads.filter(thread => thread.evaluating && thread.evaluating.deadline < new Date().toISOString())
         .map(thread => ({ kind: 'eval-overdue' as const, thread })),
-      { kind: 'eval-unavailable' as const, decisionId: 'u1', thread: threadSummary(), reason: [{ code: 'timeout' }], triggerId: 'e3' },
+      ...server.unavailable.map(item => ({ kind: 'eval-unavailable' as const, decisionId: item.decisionId, thread: item.thread ?? threadSummary(), reason: [{ code: 'timeout' }], triggerId: item.triggerId })),
       ...server.settings.paused ? [{ kind: 'executor-paused' as const }] : [],
       // As on the host, every entry in error that is not a Source's own, a Policy sync, or the individually listed unavailable Evals is a runtime-error.
       ...Object.entries(server.health).filter(([name, item]) => item.state === 'error' && !KINDS.some(kind => kind.health.includes(name))
@@ -247,7 +254,16 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
-    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    health: {}, down: false, downPaths: [], pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    unavailable: [{ decisionId: 'u1', triggerId: 'e3' }],
+    budget: {
+      day: '2026-09-23',
+      today: { tokens: 1200, costUsd: 0.015, calls: 4, byComponent: { coordinator: { tokens: 400, costUsd: 0.005, calls: 2 }, worker: { tokens: 800, costUsd: 0.01, calls: 2 }, subagent: { tokens: 0, costUsd: 0, calls: 0 } } },
+      allTime: { tokens: 12000, costUsd: 0.15, calls: 40 },
+      limits: { dailyTokenLimit: null, dailyCostUsdLimit: null, perTicketTokenLimit: null },
+      exceeded: { dailyTokens: false, dailyCost: false },
+      topTickets: [],
+    },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -256,6 +272,7 @@ function initial(): PanelServer {
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
       defaults: defaultPrompts(), parts: Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) })),
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
+    blockedEffects: [],
     tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() },
     threads: [threadSummary()], threadPages: threadPage,
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
@@ -326,6 +343,74 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     'Unavailable Eval not found') },
   'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
     : 'open']) },
+  'GET effects/blocked': { query: ['limit', 'cursor'], answer: ({ query }) => {
+    const limit = Math.min(Number(query.limit ?? 200) || 200, 1000)
+    const after = Number(query.cursor ?? 0) || 0
+    const page = server.blockedEffects.slice(after, after + limit)
+    return { items: page, count: server.blockedEffects.length, nextCursor: after + page.length < server.blockedEffects.length ? String(after + page.length) : undefined }
+  } },
+  'POST effects/:kind/rearm': { body: true, answer: ({ params, body }) => {
+    const item = server.blockedEffects.find(effect => effect.kind === params.kind && effect.key === body.key)
+    if (!item) return { rearmed: false }
+    if (item.attemptUnknown && !body.acknowledgeUnknownOutcome) return { rearmed: false, requiresAcknowledgement: true }   // an unknown-outcome row needs the explicit acknowledgement
+    if (item.expiredWindow && !body.acknowledgeExpiredWindow) return { rearmed: false, requiresAcknowledgement: true }
+    if (body.expectedGeneration != null && body.expectedGeneration !== item.generation) return { rearmed: false }   // production CAS: refuse without mutating
+    server.blockedEffects = server.blockedEffects.filter(effect => effect !== item)
+    return { rearmed: true }
+  } },
+  'POST effects/rearm-all': { body: true, answer: ({ body }) => {
+    let rearmed = 0, skippedUnknown = 0
+    server.blockedEffects = server.blockedEffects.filter(item => {
+      if (body.kind && item.kind !== body.kind) return true
+      if (body.class && item.class !== body.class) return true
+      if (item.attemptUnknown && !body.acknowledgeUnknownOutcome) { skippedUnknown++; return true }
+      if (item.expiredWindow && !body.acknowledgeExpiredWindow) { skippedUnknown++; return true }
+      rearmed++
+      return false
+    })
+    return { rearmed, skippedUnknown, skippedInFlight: 0 }
+  } },
+  'POST decisions/dismiss-all': { body: true, answer: () => {
+    const dismissed = server.unavailable.length
+    server.unavailable = []
+    return { dismissed }
+  } },
+  'POST store/prune': { body: true, answer: ({ body }) => ({
+    dryRun: body.dryRun ?? true,
+    cutoff: '2026-08-24T00:00:00.000Z',
+    deleted: { tickets: 3, threads: 2, triggers: 10, decisions: 4, dispositions: 10, deliveredMessages: 5, outbox: 0, prunedSubscriptions: 1, kvKeys: 6 },
+    stats: { bytes: 4096, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } },
+  }) },
+  'GET store/integrity': { answer: () => ({
+    ok: true,
+    details: ['ok'],
+    stats: { bytes: 4096, counts: { trigger: 0, disposition: 0, thread: 0, ticket: 0, decision: 0, outbox: 0, effect: 0, delivered_message: 0, kv: 0, budget_usage: 0 } },
+  }) },
+  'POST store/backup': { body: true, answer: ({ body }) => ({
+    fileName: `orchestrator-20260923T000000000Z${body.label ? `-${body.label}` : ''}.sqlite`,
+    path: `/srv/dsh-superagent/backups/orchestrator-20260923T000000000Z${body.label ? `-${body.label}` : ''}.sqlite`,
+    sizeBytes: 65536,
+    createdAt: '2026-09-23T00:00:00.000Z',
+    prunedBackups: 0,
+  }) },
+  'POST executor/prune-workspaces': { body: true, answer: ({ body }) => ({
+    dryRun: body.dryRun ?? true,
+    cutoff: '2026-09-09T00:00:00.000Z',
+    removed: ['old-fix-t0'],
+    skippedDirty: ['dirty-fix-t9'],
+    skippedActive: ['active-fix-t1'],
+    skippedOutsideRoot: [],
+    errors: [],
+  }) },
+  'GET diagnostics/export': { answer: () => ({ exportedAt: '2026-09-23T00:00:00.000Z', state: stateView(), metricsState: 'off' }) },
+  'GET budget': { answer: () => ({
+    ...server.budget,
+    limits: {
+      dailyTokenLimit: server.settings.executor.dailyTokenLimit ?? null,
+      dailyCostUsdLimit: server.settings.executor.dailyCostUsdLimit ?? null,
+      perTicketTokenLimit: server.settings.executor.perTicketTokenLimit ?? null,
+    },
+  }) },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)
@@ -436,6 +521,8 @@ export function usePanelServer(cleanup: () => void) {
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit): Promise<Response> => {
       if (server.down) return new Response(null, { status: 404 })
       const address = new URL(url, 'http://127.0.0.1:3082')
+      const downPath = server.downPaths.find(path => address.pathname.includes(path))
+      if (downPath) return new Response(JSON.stringify({ error: `Endpoint ${downPath} unavailable` }), { status: 503, headers: { 'content-type': 'application/json' } })
       const path = address.pathname.replace('/orchestrator/api/', '')
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined

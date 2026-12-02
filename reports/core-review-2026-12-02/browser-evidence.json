@@ -1,0 +1,1275 @@
+{
+  "date": "2026-12-02",
+  "scope": "Actual React App, isolated local fixture API, user-authorized local Playwright. No live host/provider experiment.",
+  "browser": "Chromium 131.0.6778.0 via Python Playwright",
+  "html_sha256": "604f057ea1295ea8529e1a5fa225550a6f09a68435a7bd8a6af1e6a4d2f77a91",
+  "source_git_blobs": {
+    "src/client/app.tsx": "edd6be5c02178e1f75ff3659228475b45c80817f",
+    "src/client/client.css": "3727731456e9f29ba2094c04612f6dc244c07e69",
+    "src/client/hubs.tsx": "62bdc77002fab4338df61d5af386dd0f6c467ca6",
+    "src/client/locales.ts": "00e0dc1a95c58336d7c6031dc9af8b5746ff7190"
+  },
+  "source_reference": {
+    "initial": "IMG_6173.png",
+    "continuation": "IMG_6174.png",
+    "source_pixels": [
+      1206,
+      2622
+    ],
+    "comparison_css_pixels": [
+      402,
+      874
+    ],
+    "normalization": "source downsampled by 3; implementation device scale factor 1"
+  },
+  "layout_cases": [
+    {
+      "name": "desktop-overview-dark",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "document_width": 1440,
+      "heading": [
+        {
+          "width": 608,
+          "height": 24.796875,
+          "lineHeight": "24.8px"
+        }
+      ],
+      "minimum_target_width": 126.796875,
+      "minimum_target_height": 44,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "desktop-settings-dark",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "document_width": 1440,
+      "heading": [
+        {
+          "width": 608,
+          "height": 24.796875,
+          "lineHeight": "24.8px"
+        }
+      ],
+      "minimum_target_width": 126.796875,
+      "minimum_target_height": 44,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "desktop-settings-light",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "document_width": 1440,
+      "heading": [
+        {
+          "width": 608,
+          "height": 24.796875,
+          "lineHeight": "24.8px"
+        }
+      ],
+      "minimum_target_width": 126.796875,
+      "minimum_target_height": 44,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "desktop-admin-dark",
+      "viewport": {
+        "width": 1440,
+        "height": 1000
+      },
+      "document_width": 1440,
+      "heading": [
+        {
+          "width": 608,
+          "height": 24.796875,
+          "lineHeight": "24.8px"
+        }
+      ],
+      "minimum_target_width": 126.796875,
+      "minimum_target_height": 44,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "mobile-settings-dark",
+      "viewport": {
+        "width": 402,
+        "height": 874
+      },
+      "document_width": 402,
+      "heading": [
+        {
+          "width": 355,
+          "height": 46.5,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 65.796875,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "mobile-admin-dark",
+      "viewport": {
+        "width": 402,
+        "height": 874
+      },
+      "document_width": 402,
+      "heading": [
+        {
+          "width": 355,
+          "height": 46.5,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 65.796875,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "mobile-overview-dark",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document_width": 390,
+      "heading": [
+        {
+          "width": 343,
+          "height": 46.5,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 63.390625,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "mobile-settings-light",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document_width": 390,
+      "heading": [
+        {
+          "width": 343,
+          "height": 46.5,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 63.390625,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "mobile-settings-zh",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document_width": 390,
+      "heading": [
+        {
+          "width": 343,
+          "height": 23.25,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 63.390625,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "tablet-settings-dark",
+      "viewport": {
+        "width": 768,
+        "height": 1024
+      },
+      "document_width": 768,
+      "heading": [
+        {
+          "width": 608,
+          "height": 24.796875,
+          "lineHeight": "24.8px"
+        }
+      ],
+      "minimum_target_width": 133.34375,
+      "minimum_target_height": 44,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "narrow-settings-dark",
+      "viewport": {
+        "width": 320,
+        "height": 780
+      },
+      "document_width": 320,
+      "heading": [
+        {
+          "width": 273,
+          "height": 46.5,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 49.390625,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    },
+    {
+      "name": "mobile-execution-settings",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "document_width": 390,
+      "heading": [
+        {
+          "width": 343,
+          "height": 23.25,
+          "lineHeight": "23.25px"
+        }
+      ],
+      "minimum_target_width": 63.390625,
+      "minimum_target_height": 61,
+      "reduced_motion": true,
+      "errors": []
+    }
+  ],
+  "state_cases": [
+    {
+      "theme": "dark",
+      "unknownPrice": "passed",
+      "realMeter60Percent": "passed",
+      "missingUsageNoZero": "passed",
+      "retry": "passed",
+      "textContrast": [
+        {
+          "selector": ".dt-workspace-heading h1",
+          "foreground": [
+            242,
+            242,
+            242,
+            255
+          ],
+          "background": [
+            27,
+            27,
+            27,
+            255
+          ],
+          "ratio": 15.385854191467274
+        },
+        {
+          "selector": ".dt-workspace-heading p",
+          "foreground": [
+            182,
+            182,
+            182,
+            255
+          ],
+          "background": [
+            27,
+            27,
+            27,
+            255
+          ],
+          "ratio": 8.493815578057491
+        },
+        {
+          "selector": ".dt-preference-title",
+          "foreground": [
+            242,
+            242,
+            242,
+            255
+          ],
+          "background": [
+            44,
+            44,
+            44,
+            255
+          ],
+          "ratio": 12.474561679134712
+        },
+        {
+          "selector": ".dt-preference-hint",
+          "foreground": [
+            182,
+            182,
+            182,
+            255
+          ],
+          "background": [
+            44,
+            44,
+            44,
+            255
+          ],
+          "ratio": 6.8866261827981665
+        },
+        {
+          "selector": ".dt-usage-total",
+          "foreground": [
+            242,
+            242,
+            242,
+            255
+          ],
+          "background": [
+            44,
+            44,
+            44,
+            255
+          ],
+          "ratio": 12.474561679134712
+        },
+        {
+          "selector": ".dt-usage-actions button",
+          "foreground": [
+            108,
+            192,
+            255,
+            255
+          ],
+          "background": [
+            44,
+            44,
+            44,
+            255
+          ],
+          "ratio": 7.063391021391549
+        },
+        {
+          "selector": ".dt-hub-footnote",
+          "foreground": [
+            182,
+            182,
+            182,
+            255
+          ],
+          "background": [
+            27,
+            27,
+            27,
+            255
+          ],
+          "ratio": 8.493815578057491
+        }
+      ],
+      "errors": []
+    },
+    {
+      "theme": "light",
+      "unknownPrice": "passed",
+      "realMeter60Percent": "passed",
+      "missingUsageNoZero": "passed",
+      "retry": "passed",
+      "textContrast": [
+        {
+          "selector": ".dt-workspace-heading h1",
+          "foreground": [
+            32,
+            32,
+            32,
+            255
+          ],
+          "background": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "ratio": 16.29325535858735
+        },
+        {
+          "selector": ".dt-workspace-heading p",
+          "foreground": [
+            94,
+            94,
+            94,
+            255
+          ],
+          "background": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "ratio": 6.484186114084169
+        },
+        {
+          "selector": ".dt-preference-title",
+          "foreground": [
+            32,
+            32,
+            32,
+            255
+          ],
+          "background": [
+            237,
+            237,
+            237,
+            255
+          ],
+          "ratio": 13.917128176449094
+        },
+        {
+          "selector": ".dt-preference-hint",
+          "foreground": [
+            94,
+            94,
+            94,
+            255
+          ],
+          "background": [
+            237,
+            237,
+            237,
+            255
+          ],
+          "ratio": 5.538564717952398
+        },
+        {
+          "selector": ".dt-usage-total",
+          "foreground": [
+            32,
+            32,
+            32,
+            255
+          ],
+          "background": [
+            237,
+            237,
+            237,
+            255
+          ],
+          "ratio": 13.917128176449094
+        },
+        {
+          "selector": ".dt-usage-actions button",
+          "foreground": [
+            0,
+            97,
+            193,
+            255
+          ],
+          "background": [
+            237,
+            237,
+            237,
+            255
+          ],
+          "ratio": 5.154549318166592
+        },
+        {
+          "selector": ".dt-hub-footnote",
+          "foreground": [
+            94,
+            94,
+            94,
+            255
+          ],
+          "background": [
+            255,
+            255,
+            255,
+            255
+          ],
+          "ratio": 6.484186114084169
+        }
+      ],
+      "errors": []
+    }
+  ],
+  "functional": {
+    "scope": "Real Chromium interactions with the actual App on a local fixture-backed HTTP server; nonlocal requests blocked",
+    "summary": {
+      "meaningful_checks_passed": 69,
+      "meaningful_checks_failed": 0,
+      "page_errors": [],
+      "console_errors": [],
+      "nonlocal_requests": []
+    },
+    "findings": [
+      {
+        "id": "browser-search-focus",
+        "status": "fixed_and_browser_verified",
+        "failure": "Closing search results by Close or Escape while a popup control held focus removed it and left BODY focused.",
+        "before_report": "search-focus-before-fix.json",
+        "before_sha256": "65312874c2b5e82f8cf1c3753d86be7afc3ec3434813259dfa579a9ef04f841c",
+        "before_checks": [
+          {
+            "name": "search returns matching fixture record",
+            "passed": true
+          },
+          {
+            "name": "search close restores search-field focus",
+            "passed": false,
+            "detail": {
+              "tag": "BODY",
+              "id": "",
+              "role": null,
+              "label": null,
+              "text": "Preview dataAll tasks and measurements are sample data.ThemeLightDarkLanguageEnglish中文Reset/* Open o"
+            }
+          },
+          {
+            "name": "search Escape from input retains focus",
+            "passed": true,
+            "detail": {
+              "tag": "INPUT",
+              "id": "",
+              "role": null,
+              "label": "Search",
+              "text": ""
+            }
+          },
+          {
+            "name": "search Escape from popup restores search-field focus",
+            "passed": false,
+            "detail": {
+              "tag": "BODY",
+              "id": "",
+              "role": null,
+              "label": null,
+              "text": "Preview dataAll tasks and measurements are sample data.ThemeLightDarkLanguageEnglish中文Reset/* Open o"
+            }
+          },
+          {
+            "name": "search result opens correct work record",
+            "passed": true,
+            "detail": {
+              "page": "execution",
+              "id": "t-ui"
+            }
+          }
+        ],
+        "after_report": "search-focus-after-fix.json",
+        "after_sha256": "604f057ea1295ea8529e1a5fa225550a6f09a68435a7bd8a6af1e6a4d2f77a91",
+        "after_checks": [
+          {
+            "name": "search returns matching fixture record",
+            "passed": true
+          },
+          {
+            "name": "search close restores search-field focus",
+            "passed": true,
+            "detail": {
+              "tag": "INPUT",
+              "id": "",
+              "role": null,
+              "label": "Search",
+              "text": ""
+            }
+          },
+          {
+            "name": "search Escape from input retains focus",
+            "passed": true,
+            "detail": {
+              "tag": "INPUT",
+              "id": "",
+              "role": null,
+              "label": "Search",
+              "text": ""
+            }
+          },
+          {
+            "name": "search Escape from popup restores search-field focus",
+            "passed": true,
+            "detail": {
+              "tag": "INPUT",
+              "id": "",
+              "role": null,
+              "label": "Search",
+              "text": ""
+            }
+          },
+          {
+            "name": "search result opens correct work record",
+            "passed": true,
+            "detail": {
+              "page": "execution",
+              "id": "t-ui"
+            }
+          }
+        ],
+        "implementation": "Design agent added explicit input focus restoration for dismissals, keeping result navigation separate."
+      }
+    ],
+    "test_harness_correction": "The first broad run assumed input[type=search] retained its query after native Escape. The harness now re-enters the query. That assertion exception is excluded from product defect counts; both actual focus failures were reproduced again before the fix.",
+    "checks": [
+      {
+        "name": "five primary sections present",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Overview",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Work",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Inbox",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Settings",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Admin",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Work",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Inbox",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Settings",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Admin",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Overview",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving End",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving Home",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowLeft wrap",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Connections",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Connections",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Permissions & rules",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Permissions & rules",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Models & execution",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Models & execution",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Admin & maintenance",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Connection diagnostics",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Connection diagnostics",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Decision log",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Decision log",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Performance & usage",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Performance & usage",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Prompts & skills",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Prompts & skills",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group destination Deployment & maintenance",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "group return Deployment & maintenance",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "unsaved execution draft retained through navigation",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "unsaved execution draft and route retained through reload",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "discard restores fixture value and keeps focus in form",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "save sends edited value with observed revision",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "saved execution setting persists through navigation",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "failed fixture save retains edit with recoverable error",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "retry saves retained edit after transient fixture error",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal receives focus on open",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal Tab stays inside dialog",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal Shift+Tab wraps inside dialog",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal Escape restores opener focus",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "zero-day cleanup preview sends dry run without substituting default",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "zero-day cleanup confirmation displays the reviewed target",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "cancel cleanup causes no destructive request and restores focus",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "confirmed zero-day cleanup sends exact approved request",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "five primary sections present",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Overview",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Work",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Inbox",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Settings",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "navigate Admin",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Work",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Inbox",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Settings",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Admin",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowRight Overview",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving End",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving Home",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "roving ArrowLeft wrap",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal receives focus on open",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal Tab stays inside dialog",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal Shift+Tab wraps inside dialog",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "modal Escape restores opener focus",
+        "passed": true,
+        "snapshot": "initial"
+      },
+      {
+        "name": "search returns matching fixture record",
+        "passed": true,
+        "snapshot": "search_fix"
+      },
+      {
+        "name": "search close restores search-field focus",
+        "passed": true,
+        "snapshot": "search_fix"
+      },
+      {
+        "name": "search Escape from input retains focus",
+        "passed": true,
+        "snapshot": "search_fix"
+      },
+      {
+        "name": "search Escape from popup restores search-field focus",
+        "passed": true,
+        "snapshot": "search_fix"
+      },
+      {
+        "name": "search result opens correct work record",
+        "passed": true,
+        "snapshot": "search_fix"
+      }
+    ],
+    "limits": [
+      "64 unaffected checks are retained from the first served HTML; only the five search checks were rerun after the targeted fix.",
+      "All API data and mutations are disposable fixtures; no live provider calls or installed-host durability claim.",
+      "Full document reload resets saved fixture backend values. Reload evidence concerns unsaved client drafts and routing, not backend persistence.",
+      "Save-error recovery was tested with one explicit local synthetic 422 response. Other requests use the unmodified preview fixture.",
+      "No visual-quality, long-run performance, or real network reliability claim."
+    ],
+    "snapshots": {
+      "initial": "65312874c2b5e82f8cf1c3753d86be7afc3ec3434813259dfa579a9ef04f841c",
+      "search_fix": "604f057ea1295ea8529e1a5fa225550a6f09a68435a7bd8a6af1e6a4d2f77a91"
+    }
+  },
+  "screenshots": [
+    {
+      "file": "desktop-admin-dark-full.png",
+      "pixels": [
+        1440,
+        1009
+      ],
+      "sha256": "932744a89896baff01739a12cf1048f8858100aa22160d42bf48f0357531db4d"
+    },
+    {
+      "file": "desktop-admin-dark-viewport.png",
+      "pixels": [
+        1440,
+        1000
+      ],
+      "sha256": "580d86a888303cf9a311911a9180f6ddac6251eda122fae3b8b5e4a44528fa2d"
+    },
+    {
+      "file": "desktop-overview-dark-full.png",
+      "pixels": [
+        1440,
+        1221
+      ],
+      "sha256": "6eb5abdba286b656a25d482b02e0fa4d050a71f803ebd4c35fba237a9311f2a8"
+    },
+    {
+      "file": "desktop-overview-dark-viewport.png",
+      "pixels": [
+        1440,
+        1000
+      ],
+      "sha256": "ecfa5795db409548b59aa95407c5420c5dc4f5f15b2a6920794402303f212d40"
+    },
+    {
+      "file": "desktop-settings-dark-full.png",
+      "pixels": [
+        1440,
+        1192
+      ],
+      "sha256": "9b5f744a1a4af75140fd9d9309064991412012255dc8c45b34bf68ff46262c47"
+    },
+    {
+      "file": "desktop-settings-dark-groups.png",
+      "pixels": [
+        1440,
+        1000
+      ],
+      "sha256": "f4793b6683b893cbb5796895e56e6ed31f77ac0b29d05332ce567190e635d3c9"
+    },
+    {
+      "file": "desktop-settings-dark-viewport.png",
+      "pixels": [
+        1440,
+        1000
+      ],
+      "sha256": "c6c29093addd49069c85b27b832fecca2d7d9eb7799f79cc4a0507afd9200499"
+    },
+    {
+      "file": "desktop-settings-light-full.png",
+      "pixels": [
+        1440,
+        1192
+      ],
+      "sha256": "8ba7885609060544509aa2796610c940366ab5fa7098ee1add1537ece170f34a"
+    },
+    {
+      "file": "desktop-settings-light-groups.png",
+      "pixels": [
+        1440,
+        1000
+      ],
+      "sha256": "39d14ee1e593c4a21413b7eed6e3ef11dc593c4e4ebf56360574d71c5e446a57"
+    },
+    {
+      "file": "desktop-settings-light-viewport.png",
+      "pixels": [
+        1440,
+        1000
+      ],
+      "sha256": "3948318ac4886fa4eeb2334bfa3b6883ef73582e32475aec729949e6da85b409"
+    },
+    {
+      "file": "mobile-admin-dark-full.png",
+      "pixels": [
+        402,
+        1190
+      ],
+      "sha256": "45c9cb81083a00df71c5f1b638bb0869835b2d7649144509148c883ec3142439"
+    },
+    {
+      "file": "mobile-admin-dark-viewport.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "7d550f64f7820b6f8cc1f2603f6dc8c5ee3dad49dedabdd49245dc6c6ebd4e13"
+    },
+    {
+      "file": "mobile-execution-settings-full.png",
+      "pixels": [
+        390,
+        2442
+      ],
+      "sha256": "16f28cb219445dd59a3a17f68b4cc6cb1b81782c01afa065319b7c7f7efa6375"
+    },
+    {
+      "file": "mobile-execution-settings-viewport.png",
+      "pixels": [
+        390,
+        844
+      ],
+      "sha256": "c90997946362a090eaf9befbd6627410fb18e9100d917f1714f047a3746b5936"
+    },
+    {
+      "file": "mobile-overview-dark-full.png",
+      "pixels": [
+        390,
+        1936
+      ],
+      "sha256": "d477001a3f725f9b5cd5cc42a522e7911b3c3f7d1a56857b08ca293616a89d35"
+    },
+    {
+      "file": "mobile-overview-dark-viewport.png",
+      "pixels": [
+        390,
+        844
+      ],
+      "sha256": "5d423cff2c2763e10a8cca8bdc6e4df2bda29b34260049fc12df4f6a14be3804"
+    },
+    {
+      "file": "mobile-settings-dark-full.png",
+      "pixels": [
+        402,
+        1393
+      ],
+      "sha256": "f15733259a2f94e73f1a2b2d102eb13044af7d5bc977ac1de2b000af25acd4d4"
+    },
+    {
+      "file": "mobile-settings-dark-groups.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "75cecaf699cf436524c2f08e8e24b3631bf9262c267a085ee4117f5f8b603837"
+    },
+    {
+      "file": "mobile-settings-dark-viewport.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "538e08c17d5930a0773fedfd1858c2f1e50bf99445112a5ef85e75df288b6801"
+    },
+    {
+      "file": "mobile-settings-light-full.png",
+      "pixels": [
+        390,
+        1393
+      ],
+      "sha256": "e586894cad586ab518dfb1ec0bfdcc225b2bbdde963b2df94dc8359889695844"
+    },
+    {
+      "file": "mobile-settings-light-groups.png",
+      "pixels": [
+        390,
+        844
+      ],
+      "sha256": "93271255b1d69a3f52b7d9f62b11d797fa3a0c2d5993cfd00fe9a159b9707d23"
+    },
+    {
+      "file": "mobile-settings-light-viewport.png",
+      "pixels": [
+        390,
+        844
+      ],
+      "sha256": "83dcb21dcdbad6e5770b5c41cd834939305589636c5a38a031ee4c19e1c6c9ed"
+    },
+    {
+      "file": "mobile-settings-zh-full.png",
+      "pixels": [
+        390,
+        1285
+      ],
+      "sha256": "a5fed00c4f6986fe322e7802f92f683f46bb2a736965b745f7777308a44e221d"
+    },
+    {
+      "file": "mobile-settings-zh-groups.png",
+      "pixels": [
+        390,
+        844
+      ],
+      "sha256": "9cb657868a1f111436305b53d086082a7103e76f40c470d821b4fd31af0d5637"
+    },
+    {
+      "file": "mobile-settings-zh-viewport.png",
+      "pixels": [
+        390,
+        844
+      ],
+      "sha256": "c9a3fd73c60859d12be315401cdc4cb2245b63ff03989e68c129887c89fcddef"
+    },
+    {
+      "file": "mobile-unavailable-usage-dark.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "8a82f46408c485aac5e68649653dd3a428823f2452bc90aaa74ebde2596aa557"
+    },
+    {
+      "file": "mobile-unavailable-usage-light.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "d2f8dbe348e5e86589f26063a304891e18a615f4f3398205674735d29006aeee"
+    },
+    {
+      "file": "mobile-unknown-usage-dark.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "fe1df79f1df1b3c7629d247adcdfafe8a1cc9e18a74bececc428e1408f9e757c"
+    },
+    {
+      "file": "mobile-unknown-usage-light.png",
+      "pixels": [
+        402,
+        874
+      ],
+      "sha256": "6865c152e6e51650c5181709e24a9cf8a6951f5611b4ac908294f46a8d4dcf45"
+    },
+    {
+      "file": "narrow-settings-dark-full.png",
+      "pixels": [
+        320,
+        1558
+      ],
+      "sha256": "244dd50c7b8747cb3943bf1ce3800e95b6b51fb167fe44d63ea24f390419747d"
+    },
+    {
+      "file": "narrow-settings-dark-groups.png",
+      "pixels": [
+        320,
+        780
+      ],
+      "sha256": "df835bbd935cad70f25214aa4cd67ca9f88f6d4d8772e738e3a0c735336d30dc"
+    },
+    {
+      "file": "narrow-settings-dark-viewport.png",
+      "pixels": [
+        320,
+        780
+      ],
+      "sha256": "2eefae43a3400d37f7399172196735f09054b6a44bd86378f2a014daae3eef88"
+    },
+    {
+      "file": "reference-focus-comparison.png",
+      "pixels": [
+        852,
+        720
+      ],
+      "sha256": "34f8958261cde3b3e0852710d2d0448063ce266ce9934433ad828f81f9c01938"
+    },
+    {
+      "file": "reference-full-comparison.png",
+      "pixels": [
+        852,
+        924
+      ],
+      "sha256": "91a582a18694bbe49bc565d0a93033b8a6dcc4ee30e81d05ca17ea2ae85bb4ff"
+    },
+    {
+      "file": "tablet-settings-dark-full.png",
+      "pixels": [
+        768,
+        1282
+      ],
+      "sha256": "4d361d435efce556671b5643e29fc2655ac7895a8ba38b8f8a65573971144a07"
+    },
+    {
+      "file": "tablet-settings-dark-groups.png",
+      "pixels": [
+        768,
+        1024
+      ],
+      "sha256": "1a2530bd2741e8075489eaa02c36a77ce9aa25d89ecb8fb662ec9f6762fbaab7"
+    },
+    {
+      "file": "tablet-settings-dark-viewport.png",
+      "pixels": [
+        768,
+        1024
+      ],
+      "sha256": "457bdd01ca74a266652b86b94787fd9d0303349f748f64947bb722fd155139a7"
+    }
+  ],
+  "capture_note": "*-viewport.png and *-groups.png are browser viewport captures. *-full.png stitches unmodified screenshots of the application nested scrollport; no CSS layout changes are applied. Reference comparison montages are QA-only artifacts, not implementation screenshots."
+}

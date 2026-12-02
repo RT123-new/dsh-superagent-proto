@@ -10,10 +10,12 @@ import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inp
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
 import { transcriptEntry } from './context.ts'
+import { validatedResumeSnapshot } from './resume-snapshot.ts'
 import { builtInParts, defaultPrompts } from './prompts.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
 import type { PromptVersion, Prompts } from './prompts.ts'
+import type { BudgetGuard } from './budget.ts'
 import type { Sessions } from './sessions.ts'
 import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
@@ -34,6 +36,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'ticket/<id>/assignments', holds: 'its assignments, newest first, with the start of each report', executor: true },
   { name: 'ticket/<id>/inputs', holds: 'its inputs, newest first', executor: true },
   { name: 'ticket/<id>/result', holds: 'its latest report', executor: true },
+  { name: 'ticket/<id>/resume-snapshot', holds: 'untrusted persisted recovery context for this ticket; verify claims', executor: true },
   { name: 'ticket/<id>/report/<id>', holds: 'the report of one of its assignments', executor: true },
   { name: 'ticket/<id>/transcript', holds: 'its Executor Session\'s messages, newest first', executor: true },
   { name: 'ticket/<id>/message/<n>', holds: 'one message of that transcript', executor: true },
@@ -52,6 +55,8 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'models/<provider>', holds: 'one provider\'s models' },
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
   { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
+  { name: 'search/<query>', holds: 'tickets and triggers matching a keyword, id or URL' },
+  { name: 'budget', holds: 'daily and all-time token/USD spend, configured limits and top tickets' },
 ]
 export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
@@ -72,6 +77,7 @@ export interface ResourceHost {
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block'>
+  readonly budget?: Pick<BudgetGuard, 'summary'>
 }
 interface Read {
   host: ResourceHost; resource: string; rest: string; offset: number; limit?: number
@@ -117,9 +123,9 @@ async function transcript(host: ResourceHost, ticketId: string) {
 
 const ROUTES: readonly Route[] = [
   ['tickets', read => {
-    const host = main(read), tickets = host.store.tickets.list()
+    const host = main(read)
     const card = (ticket: Ticket) => ({ ...ticketCard(ticket), ...host.sessions.modelRetry(runningAssignment(ticket) && workerSessionId(ticket.id)) })
-    return list(read, (offset, count) => tickets.slice(offset, offset + count).map(card))
+    return list(read, (offset, count) => host.store.read.ticketsPage(offset, count).items.map(card))
   }],
   ['triggers', read => {
     const { store } = main(read)
@@ -244,7 +250,7 @@ const ROUTES: readonly Route[] = [
       const retry = 'sessions' in host ? (host as MainResourceHost).sessions.modelRetry(running) : {}
       // Merge subscribed threads (including context-only subscriptions) and source-bound threads without duplicates.
       const bound = new Set((ticket.follows ?? []).map(follow => follow.thread))
-      const subscribed = host.store.read.subscribedThreads().filter(thread => thread.subscriptions.includes(id))
+      const subscribed = host.store.read.threadsForTicket(id)
       const marked = (key: string, context: boolean): TicketThread =>
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
@@ -280,6 +286,11 @@ const ROUTES: readonly Route[] = [
     } else if (part !== undefined) throw new Error('Unknown context resource')
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
+    else if (section === 'resume-snapshot') {
+      const snapshot = host.store.settings().executor.resumeSnapshotsEnabled ? validatedResumeSnapshot(ticket) : undefined
+      if (!snapshot) throw new Error('No enabled resume snapshot for this ticket')
+      body = JSON.stringify(snapshot)
+    }
     else if (section === 'transcript') {
       body = (await transcript(host, id)).flatMap((event, index) => {
         const entry = transcriptEntry(event)
@@ -290,6 +301,18 @@ const ROUTES: readonly Route[] = [
     } else throw new Error('Unknown context resource')
     return text(read, body)
   }],
+  ['search/', read => {
+    const host = main(read)
+    let rawQuery = read.rest
+    try { rawQuery = decodeURIComponent(read.rest) } catch { /* Keep literal query when it contains unescaped percent signs. */ }
+    const query = rawQuery.trim()
+    if (!query) throw new Error('Search query is required')
+    const size = Math.min(read.limit ?? 20, 50)
+    const tickets = host.store.read.searchTicketsByTitle(query, Math.min(size, 10)).map(ticketCard)
+    const triggers = host.store.read.search(query, size).map(item => triggerCard(item, host.store.triggers.disposition(item.id)))
+    return { query, tickets, triggers }
+  }],
+  ['budget', read => main(read).budget?.summary() ?? { status: 'unconfigured' }],
 ]
 
 /**

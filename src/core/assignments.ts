@@ -1,8 +1,8 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { ReportState, Ticket } from './model.ts'
+import { latestAssignment, liveTicket, readUntil, runningAssignment } from './model.ts'
+import type { ReportState, ResumeSnapshotInput, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -11,6 +11,10 @@ import { automatic, type Tickets } from './tickets.ts'
 export interface WorkerReport {
   state: ReportState
   summary: string
+  /** Optional bounded recovery context validated by the executor tool before this report. */
+  resumeSnapshot?: ResumeSnapshotInput
+  /** Assignment observed before any asynchronous PR lookup (reject stale reports after reassignment). */
+  assignmentId?: string
   /** Open question for a person: a string asks it, `null` clears an open one, and `undefined` keeps the current one. */
   question?: string | null
   /** The person's message whose request raised the question; routes the question to the channel where it was written. */
@@ -49,7 +53,9 @@ export class Assignments extends EnginePart {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
     ticket.undelivered = ticket.undelivered.filter(id => !inputIds.includes(id)); ticket.updatedAt = this.now()
-    runningAssignment(ticket)!.deliveredAt = ticket.updatedAt
+    const running = runningAssignment(ticket)!
+    running.deliveredAt = ticket.updatedAt
+    running.deliveredAfterReport = true
     for (const input of ticket.inputs) {
       if (input.kind === 'trigger' && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
     }
@@ -60,7 +66,14 @@ export class Assignments extends EnginePart {
   read(ticketId: string, inputIds: string[]): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
-    for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
+    const curUntil = readUntil(ticket), at = this.now()
+    for (const input of ticket.inputs) {
+      if (input.kind !== 'trigger' || !inputIds.includes(input.id)) continue
+      if (!input.readAt) {
+        input.readAt = at
+        if (curUntil && curUntil >= at) input.readAfterUntil = curUntil
+      }
+    }
     this.repo.tickets.save(ticket)
   }
   turnEnded(ticketId: string, assignmentId: string): void {
@@ -69,10 +82,11 @@ export class Assignments extends EnginePart {
     runningAssignment(ticket)!.idleAt = this.now()
     this.repo.tickets.save(ticket)
   }
-  deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
+  deliveryFailed(ticketId: string, assignmentId: string, error: string, detail?: string): void {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
-    ticket.delivery = { error: error.slice(0, 300), at: this.now() }
+    // error stays the private bounded failure record; detail is the operator-safe typed rendering (mandate section 10).
+    ticket.delivery = { error: error.slice(0, 300), at: this.now(), ...(detail ? { detail } : {}) }
     this.repo.tickets.save(ticket)
   }
   /**
@@ -85,7 +99,7 @@ export class Assignments extends EnginePart {
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
     const report = running.report
-    const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
+    const busy = running.deliveredAfterReport ?? (!!running.deliveredAt && !!report && running.deliveredAt >= report.at)
     const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
@@ -109,7 +123,7 @@ export class Assignments extends EnginePart {
     if (report.answers && !person(report.answers, false)) throw new UserError('notAnswerable')
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
     if (!assignment) throw new UserError('unknownAssignment')
-    if (assignment.state === 'ended') throw new UserError('assignmentEnded')
+    if (assignment.state === 'ended' || (report.assignmentId && report.assignmentId !== assignment.id)) throw new UserError('assignmentEnded')
     const at = this.now()
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
@@ -119,7 +133,21 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
+    if (assignment.deliveredAt) assignment.deliveredAfterReport = false
+    else delete assignment.deliveredAfterReport
     assignment.report = { state: report.state, summary: report.summary, at }
+    if (report.resumeSnapshot) {
+      // Do not increment revision for a verbatim duplicate; identity/time are owned by the host.
+      const old = ticket.resumeSnapshot
+      const unchanged = old && old.assignmentId === assignment.id
+        && old.gitHeadAtCapture === report.resumeSnapshot.gitHeadAtCapture
+        && (Object.keys(report.resumeSnapshot) as (keyof ResumeSnapshotInput)[])
+          .every(field => JSON.stringify(old[field]) === JSON.stringify(report.resumeSnapshot?.[field]))
+      if (!unchanged) ticket.resumeSnapshot = {
+        ...report.resumeSnapshot, schemaVersion: 1, ticketId, assignmentId: assignment.id,
+        capturedAt: at, revision: (old?.revision ?? 0) + 1,
+      }
+    }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)

@@ -3,6 +3,7 @@
  * Variables read by workers avoid `KEY|PASSWORD|SECRET|TOKEN` in their names because DSH strips credential-shaped variables from child environments.
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
+import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
@@ -67,7 +68,7 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
   let foreign = false
   try { foreign = !await written(file) } catch { /* The file does not exist yet. */ }
   if (foreign) throw new SetupError('foreignFile', { file })
-  const temporary = `${file}.${process.pid}.tmp`
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(temporary, text, { mode })
   await rename(temporary, file)
 }
@@ -80,19 +81,23 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   const { stateDir, repository, github, feishu } = deployment
   const dir = workerBin(stateDir)
   await mkdir(dir, { recursive: true })
-  const before = await readdir(dir)
+  const before = (await readdir(dir)).filter(name => !name.endsWith('.tmp'))
   for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
   const kept = new Set<string>()
   const shim = async (name: string, body: string): Promise<void> => {
-    const temporary = join(dir, `.${name}.${process.pid}.tmp`)
+    const temporary = join(dir, `.${name}.${process.pid}.${randomUUID()}.tmp`)
     await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
     await rename(temporary, join(dir, name))
     kept.add(name)
   }
+  const realDir = (() => { try { return realpathSync(dir) } catch { return dir } })()
+  const stripTrailing = (path: string): string => path.length > 1 ? path.replace(/\/+$/, '') || '/' : path
   const withoutShims = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
+    `self=${shellQuote(stripTrailing(dir))}`,
+    `real=${shellQuote(stripTrailing(realDir))}`,
+    'rest=', 'IFS=:', 'set -f',
+    'for entry in $PATH; do clean=${entry%/}; [ -n "$clean" ] || clean=$entry; [ "$clean" = "$self" ] || [ "$clean" = "$real" ] || rest="${rest:+$rest:}$entry"; done',
     'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
@@ -102,7 +107,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
   }
-  for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
+  for (const name of before) if (!kept.has(name)) await unlink(join(dir, name)).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error })
   await own(workerGitConfig(stateDir), [
     MARKER,
     // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.

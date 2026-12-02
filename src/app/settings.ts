@@ -22,6 +22,10 @@ export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
+/** Missing and null both mean unlimited; a model must not change the operator's limits. */
+const budget = ({ executor }: SettingsValue) => JSON.stringify([
+  executor.dailyTokenLimit ?? null, executor.dailyCostUsdLimit ?? null, executor.perTicketTokenLimit ?? null,
+])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -41,8 +45,12 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   executor: {
     parse: value => ExecutorConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
-    // Only the management panel may modify shell execution paths or commands.
-    guard: (current, candidate, origin) => { if (origin !== 'panel' && environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment') },
+    // Only the management panel may modify shell execution paths, commands or usage limits.
+    guard: (current, candidate, origin) => {
+      if (origin === 'panel') return
+      if (environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment')
+      if (budget(current) !== budget(candidate)) throw new UserError('panelOnlyBudget')
+    },
   },
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),
@@ -71,6 +79,8 @@ export interface SettingsHost {
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
+  /** Samples slot capacity immediately after a committed executor settings change. */
+  executorChanged?(): void
 }
 
 /**
@@ -84,6 +94,10 @@ export class Settings {
   private readonly syncs = new Map<string, HealthEntry>()
   /** Pending exponential-backoff retry timer and last wait duration (ms) per source after a failed sync. */
   private readonly retries = new Map<string, { timer: ReturnType<typeof setTimeout>; wait: number }>()
+  /** Monotonic counter incremented when a sync succeeds, so a losing concurrent SettingsConflict does not overwrite ready health. */
+  private readonly syncWins = new Map<string, number>()
+  /** Monotonic counter incremented when a source's sync is disabled, so an in-flight sync does not overwrite paused health. */
+  private readonly syncDisabled = new Map<string, number>()
   constructor(private readonly host: SettingsHost) {
     host.lifetime.addEventListener('abort', () => { for (const { timer } of this.retries.values()) clearTimeout(timer) }, { once: true })
   }
@@ -161,7 +175,16 @@ export class Settings {
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
     if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
       try { await resolveRoleModel(this.host.context, model) }
-      catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+      catch (error) {
+        // Never reflect upstream content: prose or an attacker-chosen string code can carry remote text or a
+        // credential. Only codes from the finite LlmError contract of the pinned dsh-llm are shown; anything
+        // else becomes the fixed token 'unavailable'. Upstream detail remains in the server logs.
+        const LLM_CODES: ReadonlySet<string> = new Set(['DUPLICATE_ADAPTER', 'DUPLICATE_DIRECTORY', 'DUPLICATE_DISCOVERY', 'INVALID_ADAPTER',
+          'INVALID_CATALOG', 'INVALID_DIRECTORY', 'INVALID_DISCOVERY', 'INVALID_MODEL_CONTEXT', 'INVALID_MODEL_INFO', 'INVALID_MODEL_MAX_TOKENS',
+          'INVALID_MODEL_REASONING', 'INVALID_PREPARED_CALL', 'NO_ADAPTER', 'NO_DISCOVERY', 'REGISTRATION_DISPOSED', 'UNSUPPORTED_REASONING_EFFORT'])
+        const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined
+        throw new UserError('modelUnavailable', { block, error: code !== undefined && LLM_CODES.has(code) ? code : 'unavailable' })
+      }
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)
@@ -174,6 +197,7 @@ export class Settings {
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
     const restarting = setupChanged(old, settings) || !this.host.setup.configured()
+    const syncableBefore = new Set(this.syncable())
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
@@ -181,9 +205,18 @@ export class Settings {
     const notified = [...effects.keys()]
     store.atomic(() => {
       store.saveSettings(SettingsSchema.parse(settings), { source: origin, block, policyVersion: after, policyChanged: before !== after, notified })
-      if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings)))
+      if (origin !== 'tool') sessions.notify(...settingsNotice(block, changedPaths(old, settings), store.blockRevision(block)))
       if (before !== after) engine.policyChanged(before, after, effects)
     })
+    const syncableAfter = new Set(this.syncable())
+    for (const [sourceId, entry] of this.syncs) {
+      if (!syncableAfter.has(sourceId) && (syncableBefore.has(sourceId) || this.retries.has(sourceId) || entry.get()?.state === 'error')) {
+        this.retrySync(sourceId, false)
+        this.syncDisabled.set(sourceId, (this.syncDisabled.get(sourceId) ?? 0) + 1)
+        entry.set({ state: 'paused', detail: 'Sync disabled', at: now() })
+      }
+    }
+    if (block === 'executor' || old.executor.maxWorkers !== settings.executor.maxWorkers) this.host.executorChanged?.()
     // Rewrite worker command shims immediately when `blockedCommands` changes.
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
@@ -206,7 +239,7 @@ export class Settings {
     store.atomic(() => {
       const record = { source: origin, block: 'pause' as const, policyVersion: policyVersion(old), policyChanged: false, notified: [] }
       store.saveSettings({ ...old, paused }, record)
-      if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused']))
+      if (origin !== 'tool') sessions.notify(...settingsNotice('pause', ['paused'], store.blockRevision('pause')))
     })
     await sessions.delivery('settings:pause')
     this.host.requestPass()
@@ -232,21 +265,31 @@ export class Settings {
     const { store, sources } = this.host
     if (!this.syncable().includes(id)) throw new UserError('nothingToSync', { source: id })
     const health = this.syncHealth(id)
+    const winBefore = this.syncWins.get(id) ?? 0
+    const disabledBefore = this.syncDisabled.get(id) ?? 0
     try {
       const revision = store.blockRevision('policy')
       const part = await sources.kind(id)!.policy!.sync!.run(this.host.sourceHost, sources.policyPart(id)!, this.host.lifetime)
+      if ((this.syncDisabled.get(id) ?? 0) !== disabledBefore || !this.syncable().includes(id)) {
+        throw new UserError('nothingToSync', { source: id })
+      }
       if (revision !== store.blockRevision('policy')) throw new SettingsConflict('Policy changed during synchronization. Retry with the current settings.')
       const policy = store.settings().policy
       // Skip saving a new revision when the synced list is unchanged.
       if (JSON.stringify(part) !== JSON.stringify(policy.sources[id])) {
         await this.save('policy', { ...policy, sources: { ...policy.sources, [id]: part } }, revision, 'sync')
       }
+      this.syncWins.set(id, (this.syncWins.get(id) ?? 0) + 1)
       health.set({ state: 'ready', detail: `${part.allowed.length} allowed`, at: now() })
       this.retrySync(id, false)
       return part
     } catch (error) {
-      health.set({ state: 'error', detail: String(error), at: now() })
-      this.retrySync(id, true)
+      const disabled = (this.syncDisabled.get(id) ?? 0) !== disabledBefore
+      const outrunBySync = error instanceof SettingsConflict && (this.syncWins.get(id) ?? 0) !== winBefore
+      if (!disabled && !outrunBySync) {
+        health.set({ state: 'error', detail: String(error), at: now() })
+        this.retrySync(id, true)
+      }
       throw error
     }
   }

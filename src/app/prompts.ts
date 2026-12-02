@@ -216,12 +216,16 @@ export class Prompts {
   }
   history(offset = 0, limit = 20) {
     const current = this.current()
-    const revisions = Array.from({ length: Math.min(limit, Math.max(0, current.revision + 1 - offset)) }, (_, i) => {
-      const version = current.revision - offset - i === 0 && current.revision === 0 ? current : this.version(current.revision - offset - i)
+    const byRevision = new Map<number, PromptVersion>()
+    for (const item of this.versions.list()) byRevision.set(item.revision, item)
+    if (!byRevision.has(current.revision)) byRevision.set(current.revision, current)
+    const all = [...byRevision.values()].sort((a, b) => b.revision - a.revision)
+    const slice = all.slice(offset, offset + limit)
+    const revisions = slice.map(version => {
       const { config, ...summary } = version
-      const previous = version.previousRevision === null ? undefined : this.versions.get(version.previousRevision)?.config
+      const previous = version.previousRevision === null ? undefined : byRevision.get(version.previousRevision)?.config
       // Pre-team-section revisions are not comparable field-by-field.
-      const legacy = version.legacy || (version.previousRevision !== null && this.versions.get(version.previousRevision)?.legacy)
+      const legacy = version.legacy || (version.previousRevision !== null && byRevision.get(version.previousRevision)?.legacy)
       if (legacy) return { ...summary, changed: ['legacy'] }
       const entries = (value: PromptConfig) => ({ communication: value.communication, scope: value.scope, delivery: value.delivery,
         ...Object.fromEntries(Object.entries(value.skills).map(([name, text]) => ['skill/' + name, text])),
@@ -232,7 +236,7 @@ export class Prompts {
       const changed = previous ? [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => (before as Record<string, string>)[name] !== (after as Record<string, string>)[name]) : []
       return { ...summary, changed }
     })
-    return { revisions, next_offset: offset + revisions.length <= current.revision ? offset + revisions.length : null }
+    return { revisions, next_offset: offset + revisions.length < all.length ? offset + revisions.length : null }
   }
 }
 /** Save a new prompt revision and notify the main Session when the change originated outside its own tool call. */

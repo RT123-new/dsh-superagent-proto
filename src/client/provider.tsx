@@ -1,7 +1,7 @@
 /** Shared panel React contexts, state polling, restart detection, and action runner hook. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { caller, usePoll, type ApiMessages, type Call, type SetupView, type StateView } from './api.ts'
+import { caller, subscribeLiveEvents, usePoll, type ApiMessages, type Call, type SetupView, type StateView } from './api.ts'
 import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
@@ -58,6 +58,7 @@ export function useAction<A extends unknown[]>(action: (...args: A) => Promise<u
 const messages = (t: T): ApiMessages => ({
   offline: t('offline'), notRunning: t('hostNotRunning'), serverError: status => t('serverError', { status }),
     requestFailed: status => t('requestFailed', { status }),
+  invalidResponse: t('invalidResponse'), readTimeout: t('readTimeout'), mutationUnknown: t('mutationUnknown'),
   setup: problem => problem.values.output ? `${setupText(t, problem)}\n${problem.values.output}` : setupText(t, problem),
   // A refusal names a prompt part by its label.
   user: ({ code, values }) => t(`userError.${code}`, values.part ? { ...values, part: valueLabel(t, 'promptPart', values.part) } : values),
@@ -71,8 +72,8 @@ function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => vo
 }
 const stay = () => {}
 const noSession = async () => {}
-export function PanelProvider({ t, interval = 5000, openSession = noSession, navigate = stay, back = stay, backLabel = '', children }: {
-  t: T; interval?: number; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
+export function PanelProvider({ t, interval = 5000, liveEvents = false, openSession = noSession, navigate = stay, back = stay, backLabel = '', children }: {
+  t: T; interval?: number; liveEvents?: boolean; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
   backLabel?: string
   children: ReactNode
 }) {
@@ -83,19 +84,45 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   const [toast, setToast] = useState<{ text: string; id: number }>()
   const notify = useCallback((text: string) => setToast({ text, id: Date.now() }), [])
   // Poll at 1s during a restart until the server goes down and answers again, or time out after 30s if the restart completed between polls.
-  const [restarting, setRestarting] = useState<{ down: boolean }>()
+  const [restarting, setRestarting] = useState<{ down: boolean; fromEpoch: number }>()
   const [restarts, setRestarts] = useState(0)
-  const restart = useCallback(() => setRestarting({ down: false }), [])
-  const { data: state, error, reload } = usePoll(() => call('GET state'), [call], restarting ? 1000 : interval)
-  if (restarting && !!error !== restarting.down) {
-    setRestarting(error ? { down: true } : undefined)
-    if (!error) setRestarts(restarts + 1)
-  }
+  const [restartTick, setRestartTick] = useState(0)
+  const settledEpoch = useRef(0)
+  const restartingRef = useRef(false)
+  restartingRef.current = !!restarting
+  const restart = useCallback(() => setRestarting({ down: false, fromEpoch: settledEpoch.current }), [])
+  const { data: state, error, reload } = usePoll(async () => {
+    try { return await call('GET state') }
+    finally {
+      settledEpoch.current += 1
+      if (restartingRef.current) setRestartTick(tick => tick + 1)
+    }
+  }, [call], restarting ? 1000 : interval)
   useEffect(() => {
-    if (!restarting) return
+    if (!restarting || settledEpoch.current === restarting.fromEpoch) return
+    if (!!error !== restarting.down) {
+      if (error) setRestarting(previous => previous ? { ...previous, down: true } : previous)
+      else { setRestarting(undefined); setRestarts(count => count + 1) }
+    }
+  }, [restarting, error, restartTick])
+  const isRestarting = !!restarting
+  useEffect(() => {
+    if (!isRestarting) return
     const timer = setTimeout(() => setRestarting(undefined), 30_000)
     return () => clearTimeout(timer)
-  }, [restarting])
+  }, [isRestarting])
+  useEffect(() => {
+    if (!liveEvents) return
+    let pending: ReturnType<typeof setTimeout> | undefined
+    const stop = subscribeLiveEvents(() => {
+      if (pending) return
+      pending = setTimeout(() => {
+        pending = undefined
+        window.dispatchEvent(new Event('dsh-superagent:refresh'))
+      }, 250)
+    })
+    return () => { stop(); clearTimeout(pending) }
+  }, [liveEvents])
   const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart }), [t, call, navigate, back, backLabel,
     openSession, notify, restart])
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,

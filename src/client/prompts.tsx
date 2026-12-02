@@ -192,13 +192,15 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
       (failure: Error) => { if (active) setError(failure) })
     return () => { active = false }
   }, [call, config])
-  if (!preview || error) return <LoadState loading error={error} />
+  if (!preview && !error) return <LoadState loading />
   const shown = dirty ? compare : 'default'
   // A built-in skill is a built-in part, by its key.
-  const team = isSkill(target) && Object.hasOwn(preview.config.skills, target.slice(6))
-  const parts: { name: string; kind: 'team' | 'fixed' | 'generated'; key?: string; heading?: string; text: string }[] = isSkill(target)
-    ? [{ name: target, kind: team ? 'team' : 'fixed', ...team ? {} : { key: target }, text: preview.value.skills[target.slice(6)] ?? '' }]
-    : preview.value.parts[target]
+  const team = !!preview && isSkill(target) && Object.hasOwn(preview.config.skills, target.slice(6))
+  const parts: { name: string; kind: 'team' | 'fixed' | 'generated'; key?: string; heading?: string; text: string }[] = !preview ? []
+    : isSkill(target)
+      ? [{ name: target, kind: team ? 'team' : 'fixed', ...team ? {} : { key: target }, text: preview.value.skills[target.slice(6)] ?? '' }]
+      : preview.value.parts[target]
+  const skillNames = preview ? Object.keys(preview.value.skills) : [...Object.keys(config.skills), ...view.builtin]
   const builtIn = (key: string) => view.parts.find(part => part.key === key)
   return <>
     <div className="dt-subhead">
@@ -206,7 +208,7 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
         onChange={event => setTarget(event.target.value as Target)}>
         <option value="orchestrator">{valueLabel(t, 'promptRole', 'orchestrator')}</option>
         <option value="worker">{valueLabel(t, 'promptRole', 'worker')}</option>
-        {Object.keys(preview.value.skills).map(name => <option key={name} value={`skill/${name}`}>{sectionLabel(t, view,
+        {skillNames.map(name => <option key={name} value={`skill/${name}`}>{sectionLabel(t, view,
           `skill/${name}`)}</option>)}
       </select>
       <Hint>{t('promptFullState', { count: parts.length, chars: parts.reduce((sum, part) => sum + part.text.length, 0),
@@ -214,11 +216,13 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
       <SegmentedControl className="dt-segmented dt-compare" label={t('promptCompare')} value={shown} options={[...dirty
         ? [{ value: 'saved' as const, label: t('promptCompareSaved') }] : [], { value: 'default' as const,
           label: t('promptCompareDefault') }]} onChange={setCompare} />
-      <Button variant="outline" size="sm" icon={<Icon name="copy" />} onClick={() => {
-        void navigator.clipboard.writeText(parts.map(part => part.text).join('\n\n')).then(() => notify(t('copied')))
+      <Button variant="outline" size="sm" icon={<Icon name="copy" />} disabled={!parts.length} onClick={() => {
+        void navigator.clipboard?.writeText(parts.map(part => part.text).join('\n\n'))
+          .then(() => notify(t('copied')), failure => notify(errorText(failure)))
       }}>{t('promptCopyAll')}</Button>
     </div>
-    {parts.map(part => {
+    {error && <LoadState loading={false} error={error} />}
+    {preview && parts.map(part => {
       const { kind } = part
       const text = sectionText(preview.config, part.name) ?? ''
       const entry = part.key === undefined ? undefined : builtIn(part.key)

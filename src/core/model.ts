@@ -225,6 +225,8 @@ export interface Assignment {
   report?: { state: ReportState; summary: string; at: string }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
+  /** Whether an Input was delivered after the latest report, resolving same-millisecond ordering with `report.at`. */
+  deliveredAfterReport?: boolean
   /**
    * When a turn of its worker last ended with nothing left to run for it and nothing waiting for it: what its Session took
    * into a step before, the worker read.
@@ -242,6 +244,10 @@ export type TicketInput =
      * it waits in the Session. One delivered before reads were recorded has none, and counts as read from `deliveredAt`.
      */
     readAt?: string | null
+    /** Latest `readUntil` timestamp already reached when `readAt` was recorded at the same millisecond (so it was read after that boundary). */
+    readAfterUntil?: string
+    /** Timestamp of a `blocked`/`failed` report this human input arrived after in the same millisecond. */
+    liftsReportAt?: string
     /** The Assignment it was last delivered to. */
     deliveredTo?: string
     /** When an earlier version handed it to the worker. */
@@ -273,6 +279,25 @@ export type TicketEndBy = 'executor' | 'human'
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
+/** Worker-authored recovery hint; persisted by the host, never authoritative over the source request or real repository state. */
+export interface ResumeSnapshotInput {
+  currentState: string
+  nextAction: string
+  openQuestion: string
+  completedWork: string[]
+  testsPerformed: string[]
+  remainingWork: string[]
+  evidenceRefs: string[]
+  gitHeadAtCapture?: string
+}
+/** Versioned snapshot, tied to one ticket and the assignment that generated it. */
+export interface ResumeSnapshot extends ResumeSnapshotInput {
+  schemaVersion: 1
+  ticketId: string
+  assignmentId: string
+  capturedAt: string
+  revision: number
+}
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -283,12 +308,16 @@ export interface Ticket {
   channels: ChannelRef[]
   /** When, by whom, and how the ticket ended, with a person's or the host's reason beyond the outcome; an open ticket has none. */
   ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
+  /** Latest successfully committed recovery hint. Does not grant any authority. */
+  resumeSnapshot?: ResumeSnapshot
   /** Open question for a person; cleared by the executor or when the ticket ends. */
   attention?: Attention
   assignments: Assignment[]
   inputs: TicketInput[]
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
+  /** Whether an ended ticket with `undelivered` awaits `wake()`; `false` suppresses wakes until a human trigger arrives. */
+  wakePending?: boolean
   /**
    * Threads a Source made the ticket follow, such as its pull requests': a `ready` report ends the ticket only once
    * `followsDone` holds; the close that makes it hold ends the ticket with that outcome unless its work has not finished (see
@@ -304,7 +333,7 @@ export interface Ticket {
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
-  delivery?: { error: string; at: string }
+  delivery?: { error: string; at: string; detail?: string }
 }
 /**
  * A Thread a ticket follows, by its key: `own` when the ticket opened it, such as its own pull request, and when and how it
@@ -349,5 +378,6 @@ export function readUntil(ticket: Pick<Ticket, 'assignments'>, progress = true):
 export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
-  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context
+    && (input.at > report.at || input.liftsReportAt === report.at))
 }

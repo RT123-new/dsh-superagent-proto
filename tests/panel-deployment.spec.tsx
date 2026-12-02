@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { PluginConfig } from '../src/client/deployment.tsx'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at, translator } from './fixtures/panel.tsx'
+import { openSettings, usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at, translator } from './fixtures/panel.tsx'
 import { server, problemOf, fakeForm } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -13,8 +13,8 @@ it('saves this machine\'s settings in the Deployment settings through DSH\'s con
   const { form: editable, mutations } = fakeForm()
   server.form = editable
   await mount()
-  await click(tab(zh['tab.settings']))
-  await click(find(zh['settingsGroup.deployment'], '.dt-settings-link'))
+  await openSettings('source')
+  await openSettings('deployment')
   expect(text()).toContain('/srv/dsh-superagent')
   // Accounts are on the Source settings; the Plugin Manager page, where those are not at hand, shows them here.
   expect(text()).not.toContain('@agent-bot')
@@ -149,4 +149,27 @@ it('ends a restart that never stopped answering after half a minute, and reads t
   expect(reads()).toBe(ended)
   await advance(2_000)
   expect(reads()).toBe(ended + 1)
+})
+
+
+it('preserves unsaved Deployment limits through hub navigation and remount, and discards them only explicitly', async () => {
+  const { form, mutations } = fakeForm()
+  server.form = form
+  at({ page: 'settings', query: { group: 'deployment' } })
+  await mount()
+  const original = field<HTMLInputElement>(zh.deploymentContextTimeout).value
+  await type(field<HTMLInputElement>(zh.deploymentContextTimeout), '20000')
+  await click(zh.adminHome)
+  await click(tab(zh['nav.settings']))
+  await openSettings('deployment')
+  expect(field<HTMLInputElement>(zh.deploymentContextTimeout).value).toBe('20000')
+  await remount()
+  expect(field<HTMLInputElement>(zh.deploymentContextTimeout).value).toBe('20000')
+  expect(text()).toContain(zh.draftRestored)
+  expect(mutations).toEqual([])
+  await click(zh.discard)
+  await click(zh.adminHome)
+  await openSettings('deployment')
+  expect(field<HTMLInputElement>(zh.deploymentContextTimeout).value).toBe(original)
+  expect(mutations).toEqual([])
 })

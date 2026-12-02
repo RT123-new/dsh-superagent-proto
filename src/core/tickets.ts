@@ -17,7 +17,8 @@ export const automatic = (input: TicketInput | undefined): boolean => input?.kin
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
  */
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
-  ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
+  ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until
+  : !!input.readAt && input.readAt <= until && input.readAfterUntil !== until
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
 
 /**
@@ -184,6 +185,9 @@ export class Tickets extends EnginePart {
    */
   markUnrelated(ticketId: string, thread: string, reason: string): void {
     const ticket = this.require(ticketId)
+    // A stale worker (stopped, replaced or ended) keeps its registered tools for a while; its authority ended with the
+    // ticket, so the mutation path is refused like ack/follow/report already refuse.
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
     if (this.source(ticket)?.threads.some(ref => threadKey(ref) === thread)) throw new UserError('sourceThread')
     if (ticket.follows?.some(item => item.thread === thread)) throw new UserError('followedThread')
     if (!this.repo.threads.get(thread)?.subscriptions.includes(ticketId)) throw new UserError('notFollowing')
@@ -202,8 +206,8 @@ export class Tickets extends EnginePart {
     // Iterate tickets oldest first so deliveries queue in acceptance order.
     for (const ticket of this.repo.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const effect = effects.get(ticket.id)
-      // Include `at` in the input key so repeated transitions between the same policy versions still record a new input.
-      if (effect) this.addInput(ticket, { id: key('input', ticket.id, 'policy', from, to, at), kind: 'policy-changed', from, to, at, effect })
+      // The append position, unlike wall time, distinguishes repeated transitions in the same millisecond.
+      if (effect) this.addInput(ticket, { id: key('input', ticket.id, 'policy', from, to, String(ticket.inputs.length)), kind: 'policy-changed', from, to, at, effect })
     }
   }
   /**
@@ -216,6 +220,10 @@ export class Tickets extends EnginePart {
     const tickets = current?.subscriptions.filter(id => ticketId === undefined || id === ticketId) ?? []
     if (!current || !tickets.length) return false
     current.subscriptions = current.subscriptions.filter(id => !tickets.includes(id))
+    if (current.context) {
+      current.context = current.context.filter(id => !tickets.includes(id))
+      if (!current.context.length) delete current.context
+    }
     this.repo.threads.save(current)
     for (const id of tickets) {
       const ticket = this.repo.tickets.get(id)
@@ -233,10 +241,18 @@ export class Tickets extends EnginePart {
    */
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
+    if (input.kind === 'trigger' && input.human && !input.context) {
+      const report = latestAssignment(ticket)?.report
+      if ((report?.state === 'blocked' || report?.state === 'failed') && input.at === report.at) input.liftsReportAt = report.at
+    }
     ticket.inputs.push(input); ticket.updatedAt = this.now()
     // Hold back automated inputs while the worker is waiting on a person.
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
     if (!held) ticket.undelivered.push(input.id)
+    if (!liveTicket(ticket) && ticket.ended?.by !== 'human') {
+      if (input.kind === 'trigger' && input.human) ticket.wakePending = true
+      else if (ticket.wakePending !== true) ticket.wakePending = false
+    }
     this.repo.tickets.save(ticket)
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
@@ -257,9 +273,12 @@ export class Tickets extends EnginePart {
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
     // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
     const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
-    if (first?.kind !== 'trigger') return
+    if (first?.kind !== 'trigger') {
+      if (ticket.wakePending !== false) { ticket.wakePending = false; this.repo.tickets.save(ticket) }
+      return
+    }
     const at = this.now()
-    delete ticket.ended; ticket.updatedAt = at
+    delete ticket.ended; delete ticket.wakePending; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
@@ -311,6 +330,7 @@ export class Tickets extends EnginePart {
   private refuse(ticket: Ticket): void {
     const waiting = this.triggersOf(ticket, ticket.undelivered), left = this.untaken(ticket, ticket.undelivered)
     ticket.undelivered = []
+    delete ticket.wakePending
     this.repo.tickets.save(ticket)
     this.letGo(ticket.id, waiting, left)
   }
@@ -351,12 +371,14 @@ export class Tickets extends EnginePart {
     const waiting = this.triggersOf(ticket, ticket.undelivered)
     const left = this.untaken(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger'
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
+    const attention = ticket.attention
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
     ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()
-    delete ticket.attention; delete ticket.delivery
+    delete ticket.attention; delete ticket.delivery; delete ticket.wakePending
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
     this.repo.tickets.save(ticket)
+    if (attention) this.replies.withdrawAttention(attention.id)
     this.letGo(ticketId, waiting, left)
     this.emit('ticket.ended', { ticketId, by, outcome, ...why })
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)

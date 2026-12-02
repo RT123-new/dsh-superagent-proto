@@ -56,6 +56,14 @@ export async function click(target: string | HTMLElement) {
   await act(async () => { element.click() })
   await settle()
 }
+export async function openAdmin(page: 'source' | 'eval' | 'metrics') {
+  await click(document.getElementById('dt-tab-admin')!)
+  await click(document.querySelector<HTMLElement>(`.dt-preference-row[data-destination="${page === 'metrics' ? 'admin' : page}"]`)!)
+}
+export async function openSettings(group: 'source' | 'eval' | 'execution' | 'prompts' | 'deployment') {
+  await click(document.getElementById(group === 'prompts' || group === 'deployment' ? 'dt-tab-admin' : 'dt-tab-settings')!)
+  await click(document.querySelector<HTMLElement>(`.dt-preference-row[data-settings-group="${group}"]`)!)
+}
 export async function type(element: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, value: string) {
   const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : element instanceof HTMLSelectElement
     ? HTMLSelectElement.prototype

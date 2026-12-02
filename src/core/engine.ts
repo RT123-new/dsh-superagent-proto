@@ -77,7 +77,10 @@ export class Engine {
     for (const thread of this.repo.threads.active()) if (thread.evaluating) this.repo.atomic(() => { this.evals.due(thread, policy) })
     if (policy.paused) return
     for (const ticket of this.repo.tickets.active()) {
-      if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
+      if (!liveTicket(ticket) && ticket.wakePending !== false && (ticket.wakePending || ticket.undelivered.some(id => {
+        const input = ticket.inputs.find(item => item.id === id)
+        return input?.kind === 'trigger' && !!input.human
+      }))) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
     for (const thread of this.repo.threads.active()) {
       if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
@@ -194,8 +197,8 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
   }
   /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
-  deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
-    this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error) })
+  deliveryFailed(ticketId: string, assignmentId: string, error: string, detail?: string): void {
+    this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error, detail) })
   }
   /**
    * A worker's request, through its Executor, to mark a Thread attached to its ticket unrelated, for `reason`: only that

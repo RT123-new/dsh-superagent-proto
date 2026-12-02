@@ -38,7 +38,7 @@ export class Evals extends EnginePart {
     const now = this.now()
     if (policy.paused) evaluation.pausedAt = now
     else if (evaluation.pausedAt) {
-      evaluation.deadline = new Date(Date.parse(evaluation.deadline) + Date.parse(now) - Date.parse(evaluation.pausedAt)).toISOString()
+      evaluation.deadline = new Date(Date.parse(evaluation.deadline) + Math.max(0, Date.parse(now) - Date.parse(evaluation.pausedAt))).toISOString()
       delete evaluation.pausedAt
     } else if (evaluation.delivered && evaluation.deadline <= now) { this.expire(thread); return }
     else return
@@ -51,6 +51,7 @@ export class Evals extends EnginePart {
     const now = this.now()
     thread.evaluating.delivered = now
     thread.evaluating.deadline = new Date(Date.parse(now) + policy.evalTimeoutMs).toISOString()
+    if (thread.evaluating.pausedAt) thread.evaluating.pausedAt = now
     this.repo.threads.save(thread)
   }
   /**
@@ -182,6 +183,7 @@ export class Evals extends EnginePart {
    */
   handback(ticketId: string, triggerId: string, reason: string): boolean {
     const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
     if (!ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === triggerId)) throw new UserError('notReached')
     if (this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)) throw new UserError('handedBack')
     return this.handBack(ticketId, this.repo.triggers.get(triggerId)!, reason)

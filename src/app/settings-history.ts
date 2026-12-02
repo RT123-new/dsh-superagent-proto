@@ -9,7 +9,7 @@ type SourceSettings = SettingsVersion['settings']['sources'][string]
 export type SettingsChangeCode = 'ruleAdded' | 'ruleRenamed' | 'ruleInstruction' | 'ruleEnabled' | 'ruleDisabled' | 'ruleRemoved'
   | 'sourceEnabled' | 'sourceDisabled' | 'sourceField' | 'sourceRowsAdded' | 'sourceRowsRemoved' | 'sourceRowsChanged' | 'sourceAdmission'
   | 'mode' | 'timeout' | 'evalModel' | 'executorModel' | 'maxWorkers' | 'paused' | 'resumed' | 'executionDirectory' | 'prepareCommand'
-  | 'blockedCommands'
+  | 'blockedCommands' | 'dailyTokenLimit' | 'dailyCostUsdLimit' | 'perTicketTokenLimit' | 'resumeSnapshotsEnabled'
 /** A single settings diff entry rendered by the panel using `change.<code>` and field labels from the Source listing. */
 export interface SettingsChange {
   code: SettingsChangeCode; items?: string[]; from?: string | number | boolean; to?: string | number | boolean; name?: string; source?: string
@@ -25,8 +25,9 @@ function fieldChanges(id: string, fields: readonly FieldSpec[], a: Record<string
     if (field.type === 'rows') {
       const rowKey = field.columns[0]!.key
       const rows = (value: unknown) => new Map((Array.isArray(value) ? value as Record<string, unknown>[] : []).map(row => [String(row[rowKey]), row]))
-      // Prefer the second column (human-readable label) over the row key when naming changed rows.
-      const label = (row: Record<string, unknown> | undefined, item: string) => String((field.columns[1] && row?.[field.columns[1].key]) || item)
+      // Prefer a second text column (human-readable label) over the row key when naming changed rows; select columns (such as listen) are not row labels.
+      const labelColumn = field.columns[1]?.type === 'text' ? field.columns[1].key : undefined
+      const label = (row: Record<string, unknown> | undefined, item: string) => String((labelColumn && row?.[labelColumn]) || item)
       const old = rows(from), next = rows(to)
       const added = [...next.keys()].filter(item => !old.has(item)).map(item => label(next.get(item), item)), removed = [...old.keys()].filter(item => !next.has(item)).map(item => label(old.get(item), item))
       const changed = [...next.keys()].filter(item => old.has(item) && !same(old.get(item), next.get(item))).map(item => label(next.get(item), item))
@@ -71,6 +72,13 @@ function settingsChanges(before: SettingsVersion['settings'], after: SettingsVer
   if (before.executor.directory !== after.executor.directory) changes.push({ code: 'executionDirectory', from: before.executor.directory, to: after.executor.directory })
   if (before.executor.prepare !== after.executor.prepare) changes.push({ code: 'prepareCommand' })
   if (!same(before.executor.blockedCommands, after.executor.blockedCommands)) changes.push({ code: 'blockedCommands', from: before.executor.blockedCommands.join(' '), to: after.executor.blockedCommands.join(' ') })
+  for (const code of ['dailyTokenLimit', 'dailyCostUsdLimit', 'perTicketTokenLimit'] as const) {
+    const from = before.executor[code] ?? 'unlimited', to = after.executor[code] ?? 'unlimited'
+    if (from !== to) changes.push({ code, from, to })
+  }
+  if (before.executor.resumeSnapshotsEnabled !== after.executor.resumeSnapshotsEnabled) {
+    changes.push({ code: 'resumeSnapshotsEnabled', from: before.executor.resumeSnapshotsEnabled, to: after.executor.resumeSnapshotsEnabled })
+  }
   for (const id of new Set([...Object.keys(before.sources), ...Object.keys(after.sources)])) changes.push(...sourceChanges(id, before.sources[id], after.sources[id], sources))
   return changes
 }

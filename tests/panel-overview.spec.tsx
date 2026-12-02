@@ -2,15 +2,15 @@
 // The overview.
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, all, find, tab, click, text } from './fixtures/panel.tsx'
+import { openAdmin, usePanel, mount, remount, all, find, tab, click, text } from './fixtures/panel.tsx'
 import { server, droppedReply, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
-it('leads the overview with the pending Tickets, then problems, the last day and the Executor, each linking to its stage', async () => {
+it('leads with pending Tickets and problems, then shows Executor capacity before recent activity, each linking to its stage', async () => {
   await mount()
-  expect(tab(zh['tab.overview']).getAttribute('aria-selected')).toBe('true')
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['概览', '来源', '触发', '评估', '执行', '设置'])
-  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['待处理工单2', '系统问题2', '过去 24 小时详情 ›', '执行器详情 ›'])
+  expect(tab(zh['nav.overview']).getAttribute('aria-selected')).toBe('true')
+  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['总览', '任务', '收件箱', '设置', '管理'])
+  expect(all('.dt-section-title').map(title => title.textContent)).toEqual(['待处理工单2', '系统问题2', '执行器详情 ›', '过去 24 小时详情 ›'])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual(['待回答', '待处理失败'])
   expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toEqual(['飞书 来源异常', '评估未完成：这个文案好奇怪'])
   // Actions sit below the title and Threads, apart from the stage, each with its icon.
@@ -18,12 +18,13 @@ it('leads the overview with the pending Tickets, then problems, the last day and
     && [...row.querySelectorAll('.dt-ticket-actions button, .dt-ticket-actions a')].every(action => action.querySelector('svg')))).toBe(true)
   expect(text()).toContain('来源会在每次轮询时自动重试')
   expect(text()).toContain('需要确认按钮颜色')
-  expect(all('.dt-stat').map(stat => stat.textContent)).toEqual(['到达12', '被过滤2', '已评估5', '接单或续做1', '执行中2 / 3', '排队0', '等待新触发1'])
+  expect(all('.dt-stat').map(stat => stat.textContent)).toEqual(['执行中2 / 3', '排队0', '等待新触发1', '到达12', '被过滤2', '已评估5', '接单或续做1'])
   expect(all('.dt-chip').map(chip => chip.textContent)[0]).toBe('GitHub#42CI 失败1')
   expect(document.querySelector('.dt-chip-problem')?.textContent).toBe('CI 失败1')
   expect(document.querySelector<HTMLAnchorElement>('a.dt-chip-link')?.href).toBe('https://github.com/acme/widgets/pull/42')
-  await click(all('.dt-more-link').at(-1)!)
-  expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
+  const executor = all('.dt-section').find(section => section.querySelector('.dt-section-name')?.textContent === zh['term.executor'])!
+  await click(executor.querySelector<HTMLButtonElement>('.dt-more-link')!)
+  expect(tab(zh['nav.execution']).getAttribute('aria-selected')).toBe('true')
 })
 
 it('re-evaluates or dismisses an unjudged Eval from the problem list', async () => {
@@ -47,7 +48,7 @@ it('follows the last day\'s counts to the status of each stage', async () => {
   // Arrived Triggers include filtered ones, which have no Thread, so no list has that count to link to.
   expect(all('.dt-stat button').map(button => button.textContent)).toEqual(['2', '1'])
   await click(all('.dt-stat button')[0]!)
-  expect(tab(zh['tab.source']).getAttribute('aria-selected')).toBe('true')
+  expect(tab(zh['nav.admin']).getAttribute('aria-selected')).toBe('true')
   await click(zh.sourceFilteredTitle)
   expect(text()).toContain('looks wrong')
   expect(text()).toContain(zh['reason.source_disabled'])
@@ -74,11 +75,11 @@ it('shows paused processing as a system problem with its resume action, and says
   server.settings = { ...server.settings, paused: true }
   await mount()
   expect(text()).toContain(zh.problemPaused)
-  await click(zh['tab.eval'])
+  await openAdmin('eval')
   expect(text()).toContain(zh.evalRecordsPaused)
   await click(zh.resumeWhere)
-  expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
-  await click(zh['tab.overview'])
+  expect(tab(zh['nav.execution']).getAttribute('aria-selected')).toBe('true')
+  await click(zh['nav.overview'])
   await click(find(zh.resumeProcessing, '.dt-att button'))
   await click(zh.confirm)
   expect(server.requests.find(request => request.path === 'executor/pause')).toMatchObject({ method: 'POST', body: { paused: false } })
@@ -103,7 +104,7 @@ it('counts the messages not sent in the last day, linking to the Source status, 
   const stat = all('.dt-stat').find(item => item.querySelector('.dt-stat-label')?.textContent === zh.flowDroppedLabel)!
   expect(stat.textContent).toBe(`${zh.flowDroppedLabel}2`)
   await click(stat.querySelector('button')!)
-  expect(tab(zh['tab.source'])?.getAttribute('aria-selected')).toBe('true')
+  expect(tab(zh['nav.admin'])?.getAttribute('aria-selected')).toBe('true')
 })
 
 it('names a failing part of dsh-superagent itself by its label', async () => {
@@ -126,10 +127,10 @@ it('words a refused retry in the interface language by its code', async () => {
 it('shows the overview in English', async () => {
   await mount(en)
   expect(all('.dt-section-title').map(title => title.textContent)).toEqual([`${en.pendingTickets}2`, `${en.problems}2`,
-    `${en.lastDay}${en.details}`, `${en['term.executor']}${en.details}`])
+    `${en['term.executor']}${en.details}`, `${en.lastDay}${en.details}`])
   expect(all('.dt-cards .dt-ticket-stage').map(item => item.textContent)).toEqual([en['stage.answer'], en['stage.failed']])
-  expect(all('.dt-stat-label').map(label => label.textContent)).toEqual([en.flowReceivedLabel, en.flowFilteredLabel, en.flowJudgedLabel,
-    en.flowAcceptedLabel, en.executingLabel, en.queuedLabel, en.idleLabel])
+  expect(all('.dt-stat-label').map(label => label.textContent)).toEqual([en.executingLabel, en.queuedLabel, en.idleLabel,
+    en.flowReceivedLabel, en.flowFilteredLabel, en.flowJudgedLabel, en.flowAcceptedLabel])
 })
 
 it('lists the unavailable Evals one by one, without the health entry that counts them as a failure of dsh-superagent', async () => {
@@ -153,7 +154,7 @@ it('says when no Source is on, an Eval is past its deadline or a message keeps f
   expect(text()).toContain('HTTP 502 from GitHub')
   await click(zh.actionOpenSources)
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.source'])
-  await click(tab(zh['tab.overview']))
+  await click(tab(zh['nav.overview']))
   await click('评估超时未决定：#9 迟迟未决')
   expect(server.requests.some(request => request.path.startsWith('threads/github:9'))).toBe(true)
 })

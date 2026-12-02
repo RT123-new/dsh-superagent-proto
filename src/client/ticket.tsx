@@ -1,12 +1,12 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
-import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
+import { actorName, localized, readableMarkers, reasonLabel, usageText, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
 
@@ -105,9 +105,13 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
+const DELIVERED_WINDOW = 50
+
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
+  const [shownDelivered, setShownDelivered] = useState(DELIVERED_WINDOW)
+  useEffect(() => { setShownDelivered(DELIVERED_WINDOW) }, [id])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
   if (!data) return <><PageHead
     title={t('term.ticket')} />{error instanceof ApiError && error.missing ? <Hint>{t('ticketNotFound')}</Hint> : <LoadState
@@ -116,6 +120,7 @@ export function TicketPage({ id }: { id: string }) {
   const actor = actorName(t, data.mandate.actor)
   const { legacy } = data.basis
   const undelivered = data.inputs.filter(input => !input.delivered)
+  const delivered = data.inputs.filter(input => input.delivered)
   const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.summary)
   const failed = data.stage === 'person' && data.action === 'failed'
   const opening = data.threads.find(thread => thread.url)
@@ -139,6 +144,7 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketMandateLabel')} value={valueLabel(t, 'strength', data.mandate.strength)} />
       <LabelValue label={t('ticketActorLabel')} value={`${valueLabel(t, 'source', data.mandate.actor.source)} · ${actor}`} />
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
+      {data.usage && <LabelValue label={t('ticketUsageLabel')} value={usageText(t, data.usage)} />}
     </div>
     {ended && <Hint>{ended}</Hint>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
@@ -153,6 +159,17 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.resumeSnapshot && <Section title={t('resumeSnapshotTitle')}>
+      <Hint>{t('resumeSnapshotDisclaimer')}</Hint>
+      <KeyValues rows={[
+        [t('resumeState'), data.resumeSnapshot.currentState],
+        [t('resumeNext'), data.resumeSnapshot.nextAction],
+        [t('resumeUnknown'), data.resumeSnapshot.openQuestion],
+        [t('resumeCaptured'), when(data.resumeSnapshot.capturedAt, t('lang'))],
+        [t('resumeRevision'), String(data.resumeSnapshot.revision)],
+      ]} />
+      {data.resumeSnapshot.potentiallyStale && <Hint>{t('resumeStale')}</Hint>}
+    </Section>}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
@@ -178,9 +195,13 @@ export function TicketPage({ id }: { id: string }) {
           <ExternalLink href={item.url} icon={item.source === 'github' ? 'pull' : 'message'}>{localized(t, item.label)}</ExternalLink>
         </li>)}</ul>
       </Details>
-      {data.inputs.length > undelivered.length && <Details icon="inbox" title={t('deliveredInputs',
-        { count: data.inputs.length - undelivered.length })}>
-        <InputList inputs={data.inputs.filter(input => input.delivered)} />
+      {delivered.length > 0 && <Details icon="inbox" title={t('deliveredInputs', { count: delivered.length })}>
+        <InputList inputs={delivered.slice(0, shownDelivered)} />
+        {delivered.length > shownDelivered && <div className="dt-row-buttons">
+          <Button variant="outline" size="sm" onClick={() => setShownDelivered(count => count + DELIVERED_WINDOW)}>
+            {t('showEarlierInputs', { count: delivered.length - shownDelivered })}
+          </Button>
+        </div>}
       </Details>}
       <Details icon="hash" title={t('identifiers')}>
         <KeyValues rows={[[t('ticketId'), <span className="dt-mono">{data.id}</span>], [t('executionDirectory'), <span

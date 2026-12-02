@@ -5,13 +5,13 @@ import { createRoot } from 'react-dom/client'
 import { Fields } from '../src/client/settings-kit.tsx'
 import { expect, it, onTestFinished } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
+import { openSettings, openAdmin, usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
 it('keeps a person\'s own value where another save changed the same setting, and says so', async () => {
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   await type(field<HTMLInputElement>(zh.maxWorkers), '6')
   server.settings = { ...server.settings, executor: { ...server.settings.executor, maxWorkers: 4 } }
@@ -25,7 +25,7 @@ it('keeps a person\'s own value where another save changed the same setting, and
 
 it('saves the Eval block on the Policy settings and the Executor with its execution environment on the Execution settings, each against its own revision', async () => {
   await mount()
-  await click(zh['tab.eval'])
+  await openAdmin('eval')
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   await click(zh['mode.auto'])
   await type(field<HTMLInputElement>(zh.evalTimeout), '180')
@@ -55,7 +55,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
     prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: { provider: 'worker-provider',
-      model: 'worker-model', reasoningEffort: 'high' } })
+      model: 'worker-model', reasoningEffort: 'high' }, resumeSnapshotsEnabled: false })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor'])
 })
@@ -66,7 +66,7 @@ it('loads configuration history on demand with localized changes, Source field l
     changes: [{ code: 'mode', from: 'off', to: 'observe' }, { code: 'sourceRowsAdded', source: 'feishu', field: 'allowed', items: ['Bob'],
       part: true }, { code: 'sourceField', source: 'feishu', field: 'syncChat', from: '', to: 'oc_team', part: true }] }] }
   await mount()
-  await click(zh['tab.eval'])
+  await openAdmin('eval')
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect(server.requests.some(request => request.path === 'policy/history')).toBe(false)
   await click(zh.configHistory)
@@ -76,7 +76,7 @@ it('loads configuration history on demand with localized changes, Source field l
 
 it('shows save and discard only while a settings block has edits, at the end of that block', async () => {
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect(all('.dt-savebar')).toHaveLength(0)
   await type(field<HTMLInputElement>(zh.maxWorkers), '6')
@@ -124,24 +124,22 @@ it('gives the focus back to the field that had it once a block\'s save ends', as
   expect(document.activeElement).toBe(input)
 })
 
-it('lists the settings groups stages first, opens each stage\'s group from its status, and returns to the last group opened',
-  async () => {
+it('opens a predictable Settings home while preserving a draft across sections and remounts', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  expect(all('.dt-settings-link').map(link => link.textContent)).toEqual(['来源', '评估', '执行', '提示词', '部署'])
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
-  for (const [tab, group] of [['来源', '来源'], ['评估', '评估'], ['执行', '执行']] as const) {
-    await click(find(tab, '[role="tab"]'))
-    await click(find(zh['tab.settings'], '.dt-status-head button'))
-    expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(group)
-  }
-  // The Trigger stage has no settings, so its status offers none.
-  await click(tab(zh['tab.trigger']))
+  expect(all('.dt-preference-row').map(link => link.getAttribute('aria-label'))).toEqual([
+    zh.settingsConnections, zh.settingsPermissions, zh.settingsExecution, zh.settingsAdmin,
+  ])
+  await click(zh.settingsExecution)
+  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['settingsGroup.execution'])
+  await type(field<HTMLInputElement>(zh.maxWorkers), '6')
+  await click(tab(zh['nav.trigger']))
   expect(all('.dt-status-head button').map(button => button.textContent)).not.toContain(zh['tab.settings'])
-  await click(tab(zh['tab.settings']))
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
-  await click(tab(zh['tab.trigger']))
   await remount()
   await click(tab(zh['tab.settings']))
-  expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
+  expect(document.querySelector('.dt-settings-hub')).not.toBeNull()
+  await click(zh.settingsExecution)
+  expect(field<HTMLInputElement>(zh.maxWorkers).value).toBe('6')
+  expect(text()).toContain(zh.draftRestored)
+  expect(server.requests.some(request => request.method === 'PUT')).toBe(false)
 })
