@@ -635,10 +635,12 @@ describe('C3: DshExecutor.pruneWorkspaces safety & cleanup', () => {
 
     const initCleanGitRepo = (target: string) => {
       mkdirSync(target, { recursive: true })
-      execFileSync('git', ['init', '-b', 'main'], { cwd: target, env: gitEnv() })
+      const env = gitEnv({ GIT_AUTHOR_NAME: 'Workspace Test', GIT_AUTHOR_EMAIL: 'workspace-test@example.invalid',
+        GIT_COMMITTER_NAME: 'Workspace Test', GIT_COMMITTER_EMAIL: 'workspace-test@example.invalid' })
+      execFileSync('git', ['init', '-b', 'main'], { cwd: target, env })
       writeFileSync(join(target, 'README.md'), 'hello\n')
-      execFileSync('git', ['add', '.'], { cwd: target, env: gitEnv() })
-      execFileSync('git', ['commit', '-m', 'init'], { cwd: target, env: gitEnv() })
+      execFileSync('git', ['add', '.'], { cwd: target, env })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: target, env })
     }
 
     const cleanDir = join(workDir, 'clean-old')
