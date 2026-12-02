@@ -120,8 +120,8 @@ export class FeishuWebhookIntake {
 
   private ensureLoaded(): void {
     if (this.loaded) return
-    this.loaded = true
     const persisted = this.host.state?.get(KV.feishu.webhookEvents)
+    this.loaded = true
     if (!Array.isArray(persisted)) return
     for (const id of persisted.slice(-MAX_SEEN_EVENTS)) {
       if (typeof id === 'string' && id) this.seenEvents.add(id)
@@ -132,11 +132,10 @@ export class FeishuWebhookIntake {
     if (!eventId) return
     this.ensureLoaded()
     if (this.seenEvents.has(eventId)) return
-    while (this.seenEvents.size >= MAX_SEEN_EVENTS) {
-      this.seenEvents.delete(this.seenEvents.values().next().value!)
-    }
-    this.seenEvents.add(eventId)
-    this.host.state?.set(KV.feishu.webhookEvents, [...this.seenEvents])
+    const next = [...this.seenEvents, eventId].slice(-MAX_SEEN_EVENTS)
+    this.host.state?.set(KV.feishu.webhookEvents, next)
+    this.seenEvents.clear()
+    for (const id of next) this.seenEvents.add(id)
   }
 
   /** Processes one raw Feishu webhook HTTP request and returns the HTTP status code and JSON body. */

@@ -2,15 +2,13 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import { z } from 'zod'
-import type { ReceiveResult, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
+import { key, type ReceiveResult, type ThreadFact, type ThreadRef, type Ticket, type Trigger } from '../core/index.ts'
 import { sameName } from '../infra/text.ts'
 import { KV, type Key } from '../kv.ts'
 import { pullsOf, ticketBranch } from './github-pull.ts'
-import { ciFact } from './github-read.ts'
 import { CommentSchema, IssueSchema, SOURCE, branchCiTrigger, ciTrigger, commentTrigger, githubPage, issueTrigger, pullTrigger } from './github-trigger.ts'
 
 const MAX_SEEN_DELIVERIES = 2_000
-const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'error'])
 const AUTO_MERGE_ON: ThreadFact = { label: { zh: '自动合并', en: 'Auto-merge' }, value: { zh: '已开启', en: 'on' } }
 
 const header = (headers: IncomingHttpHeaders, name: string): string | undefined => {
@@ -67,6 +65,8 @@ const WorkflowRunSchema = z.looseObject({
 
 export interface GithubWebhookHost {
   secret(): string | undefined
+  /** A configured secret does not override a disabled Source. */
+  enabled?(): boolean
   repository(): string | undefined
   login(): string | undefined
   defaultBranch?(): string | undefined
@@ -96,8 +96,8 @@ export class GithubWebhookIntake {
 
   private ensureLoaded(): void {
     if (this.deliveriesLoaded) return
-    this.deliveriesLoaded = true
     const persisted = this.host.state?.get(KV.github.webhookDeliveries)
+    this.deliveriesLoaded = true
     if (!Array.isArray(persisted)) return
     for (const id of persisted.slice(-MAX_SEEN_DELIVERIES)) {
       if (typeof id === 'string' && id) this.seenDeliveries.add(id)
@@ -108,11 +108,11 @@ export class GithubWebhookIntake {
     if (!deliveryId) return
     this.ensureLoaded()
     if (this.seenDeliveries.has(deliveryId)) return
-    while (this.seenDeliveries.size >= MAX_SEEN_DELIVERIES) {
-      this.seenDeliveries.delete(this.seenDeliveries.values().next().value!)
-    }
-    this.seenDeliveries.add(deliveryId)
-    this.host.state?.set(KV.github.webhookDeliveries, [...this.seenDeliveries])
+    const next = [...this.seenDeliveries, deliveryId].slice(-MAX_SEEN_DELIVERIES)
+    // A failed durable write must remain retryable in this process too.
+    this.host.state?.set(KV.github.webhookDeliveries, next)
+    this.seenDeliveries.clear()
+    for (const id of next) this.seenDeliveries.add(id)
   }
 
   /** Attempts to auto-bind an open agent-authored branch PR to the unique matching open ticket (mirroring `observePull`). */
@@ -137,22 +137,25 @@ export class GithubWebhookIntake {
     return ticket.id
   }
 
-  /** Synthesizes deterministic PR or default-branch CI triggers when a completed check suite or workflow run flips status. */
+  /**
+   * Publishes a scoped observation, never an aggregate CI judgement. A webhook describes one completed
+   * workflow/suite at one commit and may arrive out of order; only polling reads all checks on the current head.
+   * Its separate deterministic ID also leaves polling-owned fingerprints and revisions untouched.
+   */
   private handleCiCompleted(input: {
     configuredRepo: string
     defaultBranch?: string | undefined
     login: string
     name: string
+    kind: 'Workflow' | 'Check suite'
+    observationKey: string
     headSha: string
     headBranch: string | null | undefined
     conclusion: string | null | undefined
     htmlUrl?: string | undefined
     pullNumbers: number[]
   }): { triggered: number; receiveResults: ReceiveResult[] } {
-    const failing = FAILING_CONCLUSIONS.has(input.conclusion ?? '')
-    const status = failing ? 'failing' : 'passing'
     const receiveResults: ReceiveResult[] = []
-
     const prNumbers = new Set<number>(input.pullNumbers)
     if (!prNumbers.size && input.headBranch) {
       for (const ticket of this.host.openTickets?.() ?? []) {
@@ -161,57 +164,33 @@ export class GithubWebhookIntake {
         }
       }
     }
-
-    if (prNumbers.size > 0) {
-      for (const number of prNumbers) {
-        const previous = this.host.state?.get(KV.github.ci(number))
-        const fingerprint = failing ? `webhook:failing:${input.name}` : 'webhook:passing'
-        const shouldEmit = previous ? previous.fingerprint !== fingerprint : failing
-        const revision = shouldEmit ? (previous ? previous.revision + 1 : 1) : (previous?.revision ?? 0)
-        if (shouldEmit) {
-          const shortSha = input.headSha.slice(0, 7)
-          const summary = failing
-            ? `CI failed on PR #${number} at ${shortSha}: ${input.name} (${input.conclusion ?? 'failure'})\nRead github/pulls/${number}/checks for every check.`
-            : `CI passed on PR #${number} at ${shortSha}: ${input.name}\nRead github/pulls/${number}/checks for every check.`
-          const prUrl = githubPage(input.configuredRepo, number, true)
-          receiveResults.push(this.host.receive(ciTrigger({ number, html_url: prUrl, user: { login: input.login || 'github' } }, revision, summary)))
-        }
-        this.host.state?.set(KV.github.ci(number), { fingerprint, revision })
-        this.host.describeThread?.(`github:${number}`, { facts: { ci: ciFact({ failed: failing ? 1 : 0, running: 0 }) } })
-      }
-      return { triggered: receiveResults.length, receiveResults }
+    const summary = (target: string, resource: string) =>
+      `${input.kind} "${input.name}" completed with conclusion "${input.conclusion ?? 'unknown'}" for ${target} at ${input.headSha.slice(0, 7)}.\n`
+      + `Aggregate CI and current-head status are not verified by this webhook. Read ${resource} for every check before acting.`
+    const receive = (trigger: Trigger, target: string) => {
+      // Transport delivery IDs can change on redelivery. Content identity is stable across restarts and distinct from poll snapshots.
+      trigger.id = key('github-ci-webhook', input.configuredRepo.toLowerCase(), target, input.observationKey)
+      delete trigger.meta.revision
+      trigger.meta = { ...trigger.meta, webhook: true, partial: true, sha: input.headSha, conclusion: input.conclusion ?? 'unknown' }
+      receiveResults.push(this.host.receive(trigger))
     }
-
-    if (input.headBranch && input.defaultBranch && input.headBranch === input.defaultBranch) {
-      const previous = this.host.state?.get(KV.github.branchCi)
-      const prevFailed = (previous?.failures?.length ?? 0) > 0
+    for (const number of prNumbers) {
+      const url = githubPage(input.configuredRepo, number, true)
+      receive(ciTrigger({ number, html_url: url, user: { login: input.login || 'github' } }, 0,
+        summary(`PR #${number}`, `github/pulls/${number}/checks`)), `pr:${number}`)
+    }
+    if (!prNumbers.size && input.headBranch && input.defaultBranch && input.headBranch === input.defaultBranch) {
       const url = input.htmlUrl ?? `https://github.com/${input.configuredRepo}/commit/${input.headSha}`
-      const shortSha = input.headSha.slice(0, 7)
-      if (failing) {
-        const failures = [input.name]
-        if (!prevFailed || JSON.stringify(previous?.failures) !== JSON.stringify(failures)) {
-          const revision = (previous?.revision ?? 0) + 1
-          const summary = `CI failed on ${input.headBranch} at ${shortSha}: ${input.name} (${input.conclusion ?? 'failure'})\nRead github/commits/${input.headSha}/checks for every check.`
-          receiveResults.push(this.host.receive(branchCiTrigger(input.headBranch, input.headSha, revision, summary, url)))
-          this.host.state?.set(KV.github.branchCi, { branch: input.headBranch, failures, revision })
-        }
-      } else if (prevFailed) {
-        const revision = (previous?.revision ?? 0) + 1
-        const summary = `CI passed on ${input.headBranch} at ${shortSha}: ${input.name}\nRead github/commits/${input.headSha}/checks for every check.`
-        receiveResults.push(this.host.receive(branchCiTrigger(input.headBranch, input.headSha, revision, summary, url)))
-        this.host.state?.set(KV.github.branchCi, { branch: input.headBranch, failures: [], revision })
-      } else if (!previous) {
-        this.host.state?.set(KV.github.branchCi, { branch: input.headBranch, failures: [], revision: 0 })
-      }
+      receive(branchCiTrigger(input.headBranch, input.headSha, 0,
+        summary(input.headBranch, `github/commits/${input.headSha}/checks`), url), `branch:${input.headBranch}`)
     }
-
     return { triggered: receiveResults.length, receiveResults }
   }
 
   /** Processes one raw GitHub webhook HTTP request and returns the response status and JSON body. */
   handle(headers: IncomingHttpHeaders, rawBody: Buffer): { status: number; body: Record<string, unknown> } {
     const secret = this.host.secret()
-    if (!secret) return { status: 404, body: { error: 'GitHub webhooks are not enabled' } }
+    if (!secret || this.host.enabled?.() === false) return { status: 404, body: { error: 'GitHub webhooks are not enabled' } }
 
     const sig = header(headers, 'x-hub-signature-256')
     if (!verifyGithubSignature(rawBody, sig, secret)) {
@@ -240,8 +219,10 @@ export class GithubWebhookIntake {
     }
 
     const configuredRepo = this.host.repository()
+    // Setup may still be waiting for an account. Do not acknowledge-and-forget a valid delivery in that window.
+    if (!configuredRepo) return { status: 503, body: { error: 'GitHub repository setup is not ready' } }
     const repoResult = RepoSchema.safeParse(payload.repository)
-    if (!configuredRepo || !repoResult.success || !sameName(repoResult.data.full_name, configuredRepo)) {
+    if (!repoResult.success || !sameName(repoResult.data.full_name, configuredRepo)) {
       this.rememberDelivery(deliveryId)
       return { status: 202, body: { ignored: 'repository_mismatch' } }
     }
@@ -274,10 +255,6 @@ export class GithubWebhookIntake {
           url: pr.html_url,
           facts: { autoMerge: pr.auto_merge != null ? AUTO_MERGE_ON : null },
         })
-        if (action === 'synchronize' && pr.head?.sha) {
-          const previous = this.host.state?.get(KV.github.ci(pr.number))
-          this.host.state?.set(KV.github.ci(pr.number), { fingerprint: `webhook:pending:${pr.head.sha}`, revision: previous?.revision ?? 0 })
-        }
         if (action === 'opened') {
           if (login && sameName(pr.user.login, login)) {
             this.rememberDelivery(deliveryId)
@@ -305,6 +282,8 @@ export class GithubWebhookIntake {
           defaultBranch,
           login,
           name: suite.app?.name || 'check_suite',
+          kind: 'Check suite',
+          observationKey: key(event, rawBody.toString('utf8')),
           headSha: suite.head_sha,
           headBranch: suite.head_branch,
           conclusion: suite.conclusion,
@@ -319,6 +298,8 @@ export class GithubWebhookIntake {
           defaultBranch,
           login,
           name: run.name,
+          kind: 'Workflow',
+          observationKey: key(event, rawBody.toString('utf8')),
           headSha: run.head_sha,
           headBranch: run.head_branch,
           conclusion: run.conclusion,
@@ -358,8 +339,10 @@ export class GithubWebhookIntake {
         this.rememberDelivery(deliveryId)
         return { status: 202, body: { ignored: `${event}:${action}` } }
       }
-    } catch {
-      return { status: 400, body: { error: `Invalid ${event} webhook payload` } }
+    } catch (error) {
+      if (error instanceof z.ZodError) return { status: 400, body: { error: `Invalid ${event} webhook payload` } }
+      // Persistence and domain failures are retryable server errors, not malformed provider payloads.
+      throw error
     }
 
     this.rememberDelivery(deliveryId)

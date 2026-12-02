@@ -133,6 +133,7 @@ const NAV_ICONS = {
   eval: <><path d="M13 5h8M13 12h8M13 19h8" /><path d="m3 17 2 2 4-4m-6-6 2 2 4-4" /></>,
   execution: <><rect width="8" height="8" x="3" y="3" rx="2" /><path d="M7 11v4a2 2 0 0 0 2 2h4" /><rect width="8" height="8" x="13" y="13" rx="2" /></>,
   settings: <><path d="M14 17H5M19 7h-9" /><circle cx="17" cy="17" r="3" /><circle cx="7" cy="7" r="3" /></>,
+  admin: <path d={ICON_PATHS.shield} />,
 } as const
 export function NavigationIcon({ name }: { name: keyof typeof NAV_ICONS }) {
   return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"

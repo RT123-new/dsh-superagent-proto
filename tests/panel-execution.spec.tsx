@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { expect, it, vi } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, all, find, tab, click, type, text, field, at, settle } from './fixtures/panel.tsx'
+import { openSettings, openAdmin, usePanel, mount, remount, all, find, tab, click, type, text, field, at, settle } from './fixtures/panel.tsx'
 import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -12,7 +12,7 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
     source: 'github', title: '#7 x', facts: { number: { value: '#7' }, autoMerge: { label: { zh: '自动合并', en: 'Auto-merge' },
       value: { zh: '已开启', en: 'on' } } } }] })]
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
   expect(server.requests.some(request => request.path === 'tickets?state=open&limit=20')).toBe(true)
   expect(text()).toContain(zh.executorRunning)
@@ -29,13 +29,13 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['promptPart.runtime/work'])
   await type(field<HTMLInputElement>(zh.maxWorkers), '4')
-  await click(tab(zh['tab.execution']))
+  await click(tab(zh['nav.execution']))
   await click(zh.pauseProcessing)
   await click(zh.confirm)
   expect(server.requests.find(request => request.path === 'executor/pause')).toMatchObject({ method: 'POST', body: { paused: true } })
   expect(text()).toContain(zh.processingPaused)
   expect(find(zh.resumeProcessing).textContent).toBe(zh.resumeProcessing)
-  await click(tab(zh['tab.settings']))
+  await openSettings('execution')
   await click(zh.save)
   expect(server.settings).toMatchObject({ paused: true, executor: { maxWorkers: 4 } })
 })
@@ -72,7 +72,7 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   expect(all('.dt-disclosure-body .dt-table tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR/w/t1',
     'DSH_SUPERAGENT_GITHUB_NUMBER—'])
   await click(document.querySelector<HTMLElement>('.dt-trigger-link')!)
-  expect(tab(zh['tab.trigger']).getAttribute('aria-selected')).toBe('true')
+  expect(tab(zh['nav.trigger']).getAttribute('aria-selected')).toBe('true')
 })
 
 it('reports a missing Ticket instead of rendering an empty page', async () => {
@@ -97,7 +97,7 @@ it('links a question to its Channel, folds consecutive automated messages among 
   expect(all('.dt-disclosure-body .dt-row-title').map(title => title.textContent)).toEqual(['自动通知：CI of PR #42 at abc1234: 10 checks, 1 failed, 0 running.'])
   await click('同一发送者之前还有 1 条自动消息')
   expect(text()).toContain('CI of PR #42 at abc1234: 10 checks, 0 failed, 0 running.')
-  await click(zh['tab.eval'])
+  await openAdmin('eval')
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect(text()).not.toContain('到期后记为未完成')
   const tip = field(zh.evalTimeout).closest('.dt-field')!.querySelector<HTMLElement>('.dt-info')!
@@ -121,7 +121,7 @@ it('offers a Ticket awaiting review its review place and Session in the page hea
 
 it('keeps what a person types in the Execution settings, converting it once on save', async () => {
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const blocked = () => field<HTMLInputElement>(zh.blockedCommands), root = () => field<HTMLInputElement>(zh.executionDirectory),
     workers = () => field<HTMLInputElement>(zh.maxWorkers)
@@ -201,7 +201,7 @@ it('words an ended Ticket by its outcome, on its row and its page, with a person
   server.tickets.ended = [ticketSummary(fields, { stage: 'ended' }), ...server.tickets.ended]
   server.ticketDetails.t3 = { ...server.ticketDetails.t1!, ...fields, stage: 'ended' }
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(zh['ticket.ended'])
   expect(all('.dt-ticket-stage').map(stage => stage.textContent)).toEqual([zh['outcome.merged'], zh['outcome.stopped']])
   await click('已合并的工单')
@@ -217,7 +217,7 @@ it('words an ended Ticket by its outcome, on its row and its page, with a person
 it('paginates a long blocked-effects history instead of loading it unbounded', async () => {
   server.blockedEffects = Array.from({ length: 450 }, (_, i) => ({ kind: 'relay', key: `r${i}`, class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: false, generation: 1 }))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   expect(all('.dt-blocked-effects li')).toHaveLength(200)                                  // first bounded page only
   expect(server.requests.filter(request => request.path.startsWith('effects/blocked'))).toHaveLength(1)
   expect(text()).toContain('relay · r199')
@@ -235,7 +235,7 @@ it('paginates a long blocked-effects history instead of loading it unbounded', a
 it('a rearm after appending pages does not duplicate the shifted boundary row', async () => {
   server.blockedEffects = Array.from({ length: 250 }, (_, i) => ({ kind: 'relay', key: `r${i}`, class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: false, generation: 1 }))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(zh.loadMore)                                                                 // 250 rows across two pages
   expect(all('.dt-blocked-effects li')).toHaveLength(250)
   const first = all('.dt-blocked-effects li')[0]!
@@ -249,7 +249,7 @@ it('a rearm after appending pages does not duplicate the shifted boundary row', 
 it('tells the operator when the server refuses a rearm instead of silently keeping the row', async () => {
   server.blockedEffects = [{ kind: 'relay', key: 'r1', class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: false, generation: 1 }]
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(zh.rearmEffect)
   server.blockedEffects = []                                                               // a concurrent rearm wins before the confirmation
   await click(zh.confirm)
@@ -261,7 +261,7 @@ it('shows a blocked-endpoint failure instead of silently hiding blocked work', a
   vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => String(url).includes('effects/blocked')
     ? new Response(JSON.stringify({ error: 'Blocked recovery endpoint unavailable' }), { status: 503 }) : realFetch(url, init)))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   expect(server.requests.some(request => request.path.startsWith('tickets?'))).toBe(true)   // the rest of the view is healthy
   expect(text()).toContain('Blocked recovery endpoint unavailable')
 })
@@ -269,7 +269,7 @@ it('shows a blocked-endpoint failure instead of silently hiding blocked work', a
 it('keeps the earlier blocked rows with a stale notice when a refresh fails', async () => {
   server.blockedEffects = [{ kind: 'relay', key: 'r1', class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: false, generation: 1 }]
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   expect(text()).toContain('relay · r1')
   const realFetch = globalThis.fetch
   vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => String(url).includes('effects/blocked?')
@@ -291,7 +291,7 @@ it('reports a rejected blocked-history page without an unhandled rejection and L
   const onRejection = (event: PromiseRejectionEvent) => rejections.push(event.reason)
   window.addEventListener('unhandledrejection', onRejection)
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(zh.loadMore)
   expect(text()).toContain('Blocked history unavailable')
   expect(text()).toContain('relay · r0')                                                   // the first page stays
@@ -306,7 +306,7 @@ it('reports a rejected blocked-history page without an unhandled rejection and L
 it('keeps the generation the operator chose when a background refresh changes the row while confirmation is open', async () => {
   server.blockedEffects = [{ kind: 'relay', key: 'r1', class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: false, generation: 7 }]
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(zh.rearmEffect)
   server.blockedEffects = [{ ...server.blockedEffects[0]!, generation: 8 }]
   await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
@@ -327,7 +327,7 @@ it('keeps a still-blocked older page row visible with a fresh generation after t
     return realFetch(url, init)
   }))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await click(zh.loadMore)
   await click(all('.dt-blocked-effects li')[249]!.querySelector('button')!)
   await click(zh.confirm)
@@ -347,7 +347,7 @@ it('keeps newly loaded pages when a previously opened confirmation succeeds', as
   const realFetch = globalThis.fetch
   vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => { if (String(url).includes('cursor=')) await hold; return realFetch(url, init) }))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await act(async () => { find(zh.loadMore).click() })
   await click(all('.dt-blocked-effects li')[0]!.querySelector('button')!)
   await act(async () => { release() })
@@ -366,7 +366,7 @@ it('same-tick Load More double clicks dispatch one request', async () => {
   const realFetch = globalThis.fetch
   vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => { if (String(url).includes('cursor=')) { pages++; await hold } return realFetch(url, init) }))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   const more = find(zh.loadMore)
   await act(async () => { more.click(); more.click() })
   const count = pages
@@ -392,7 +392,7 @@ it('does not discard a page that settles during a refused-rearm refetch', async 
     return realFetch(url, init)
   }))
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   await act(async () => { find(zh.loadMore).click() })
   await click(all('.dt-blocked-effects li')[0]!.querySelector('button')!)
   await act(async () => { find(zh.confirm).click() })
@@ -417,7 +417,7 @@ it('sends one stop for a double click on Confirm', async () => {
 it('final review 2.4: Execution lists blocked background tasks by safe class and rearms one only on an explicit confirmed click', async () => {
   server.blockedEffects = [{ kind: 'relay', key: 'r1', class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: true, generation: 7 }]
   await mount()
-  await click(zh['tab.execution'])
+  await click(zh['nav.execution'])
   expect(text()).toContain(zh.blockedEffectsTitle)
   expect(text()).toContain('relay · r1 · permanent')
   expect(text()).toContain(zh.blockedEffectUnknown)

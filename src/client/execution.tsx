@@ -3,12 +3,12 @@ import { useEffect, useRef, useState } from 'react'
 import { TICKET_FILTERS, type BlockedEffect, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
-import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
+import { Button, DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, SwitchRow, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
-import { localized } from './text.ts'
+import { localized, usageText } from './text.ts'
 import { ConfirmButton, Hint, KeyValues, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
 export function ExecutionStatus({ filter: current, state, reload }: {
@@ -197,7 +197,8 @@ function EnvironmentVariables({ groups, sources,
 export function ExecutionSettings() {
   const { t, call } = usePanel()
   const { blocks, environment, sources } = useSettings().settings
-  const budget = usePoll(() => call('GET budget'), [])
+  const budget = usePoll(() => call('GET budget'), [call])
+  const unknownToday = budget.data?.costCoverage?.todayUnknownCalls ?? budget.data?.today.unknownCostCalls ?? 0
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = {
@@ -250,19 +251,17 @@ export function ExecutionSettings() {
           <h2 className="dt-block-title">{t('budgetSectionTitle')}<InfoTip text={t('budgetSectionIntro')} /></h2>
           {budget.data && <>
             <KeyValues rows={[
-              [t('budgetTodayLabel'), t('budgetSpendLine', {
-                tokens: budget.data.today.tokens.toLocaleString(),
-                cost: budget.data.today.costUsd.toFixed(4),
-                calls: budget.data.today.calls,
-              })],
-              [t('budgetAllTimeLabel'), t('budgetSpendLine', {
-                tokens: budget.data.allTime.tokens.toLocaleString(),
-                cost: budget.data.allTime.costUsd.toFixed(4),
-                calls: budget.data.allTime.calls,
-              })],
+              [t('budgetTodayLabel'), usageText(t, budget.data.today, budget.data.costCoverage?.todayUnknownCalls)],
+              [t('budgetAllTimeLabel'), usageText(t, budget.data.allTime, budget.data.costCoverage?.allTimeUnknownCalls)],
             ]} />
             {(budget.data.exceeded.dailyTokens || budget.data.exceeded.dailyCost) && <p className="dt-error" role="status">{t('budgetExceededHint')}</p>}
+            {unknownToday > 0 && budget.data.limits.dailyCostUsdLimit !== null && <p className="dt-error" role="status">
+              {t('budgetUnknownCostPaused')}</p>}
           </>}
+          {budget.error && <div className="dt-actions"><p className="dt-error" role="status">
+            {t(budget.data ? 'staleData' : 'settingsUsageUnavailable')}</p>
+            <Button variant="ghost" icon={<Icon name="refresh" />} onClick={() => { void budget.reload() }}>{t('retry')}</Button></div>}
+          {!budget.data && !budget.error && <p className="dt-hint" role="status">{t('loading')}</p>}
           <Field label={t('dailyTokenLimitLabel')} hint={t('dailyTokenLimitHint')}>
             <Input type="number" min={1} step={1} placeholder={t('budgetLimitUnlimited')} value={value.dailyTokenLimit}
               onChange={event => edit({ dailyTokenLimit: event.target.value })} />

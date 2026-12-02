@@ -102,15 +102,26 @@ export class Outbox implements OutboxPort {
       // exactly like the crash path instead of risking an external duplicate.
       if (error instanceof SendNotAttempted) throw error
       // Anything else means a provider request may have happened; the pre-dispatch gate above needs that fact durably.
-      store.receipts.markProviderContact(id)
+      try { store.receipts.markProviderContact(id) }
+      catch (persistenceError) {
+        // A local write error cannot turn a possible provider send into an ordinary safe-to-repeat failure.
+        throw new AttemptUnknownError(persistenceError)
+      }
       if (sources.channelIdempotency(receipt.channel.source) === undefined) throw new AttemptUnknownError(error)
       throw error
     }
     if (result === 'waiting') throw new Later('The Source is not installed')
-    store.atomic(() => {
-      store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
-      this.host.effects.cancel?.('reply', id)
-    })
+    try {
+      store.atomic(() => {
+        store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
+        this.host.effects.cancel?.('reply', id)
+      })
+    } catch (error) {
+      // The remote operation completed, but its durable receipt did not. Park it for explicit recovery,
+      // even for an idempotent provider: a failed local write cannot prove its retry window is still valid.
+      try { store.receipts.markProviderContact(id) } catch { /* The pre-send effect marker remains authoritative. */ }
+      throw new AttemptUnknownError(error)
+    }
     // Receipt queued -> the Source acknowledged the send; a `gone` target is counted apart, never as a response.
     const at = this.queued.get(id); this.queued.delete(id)
     if (result === 'gone') this.host.probe?.count('reply_gone')

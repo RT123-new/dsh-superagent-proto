@@ -14,7 +14,7 @@ import { en, zh } from '../src/client/locales.ts'
 import { PanelProvider, usePanel, usePanelData } from '../src/client/provider.tsx'
 import { reasonLabel } from '../src/client/text.ts'
 import { SettingsSchema } from '../src/policy.ts'
-import { all, at, click, field, find, mount, remount, settle, tab, text, translator, type as typeInput, usePanel as usePanelFixture } from './fixtures/panel.tsx'
+import { openAdmin, all, at, click, field, find, mount, remount, settle, tab, text, translator, type as typeInput, usePanel as usePanelFixture } from './fixtures/panel.tsx'
 import { found, server, threadSummary, trigger } from './fixtures/panel-server.ts'
 
 describe('audit hardening: HTTP API & Views', () => {
@@ -290,7 +290,7 @@ describe('audit hardening: React UI, Dark Contrast, Locales & Preview', () => {
       kind: 'relay', key: `r${i}`, class: 'permanent', attempts: 1, since: '2026-09-22T00:00:00Z', attemptUnknown: false, generation: 1,
     }))
     await mount()
-    await click(zh['tab.execution'])
+    await click(zh['nav.execution'])
     await click(zh.loadMore)
     expect(all('.dt-blocked-effects li')).toHaveLength(201)
     expect(all('button').some(b => b.textContent?.includes(zh.loadMore))).toBe(false)
@@ -350,7 +350,7 @@ describe('audit hardening: React UI, Dark Contrast, Locales & Preview', () => {
       return realFetch(url, init)
     }))
     await mount()
-    await click(zh['tab.eval'])
+    await openAdmin('eval')
     expect(text()).toContain(zh['reason.explicitRouted'])
     await act(async () => { find(zh.stop, 'button').click() })
     expect(text()).not.toContain(zh['reason.explicitRouted'])

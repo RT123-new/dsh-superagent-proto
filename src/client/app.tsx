@@ -9,9 +9,10 @@ import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
 import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
-import { HOME, TABS, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
+import { HOME, SETTINGS_HOME, TABS, initialLocation, lastSettingsGroup, primaryTab, remember, routeLabel, type Location, type Route,
   type Tab } from './route.ts'
 import { SettingsPage } from './settings.tsx'
+import { AdminPage, HubBack } from './hubs.tsx'
 import { SourceStatus } from './source.tsx'
 import { actorName, errorText, reasonLabel, valueLabel, type T, readableMarkers } from './text.ts'
 import { ThreadPage } from './thread.tsx'
@@ -143,7 +144,7 @@ function Header({ masterId }: { masterId: string | undefined }) {
   return <header className="dt-head">
     <div className="dt-head-title">
       <button type="button" className="dt-brand" onClick={() => navigate(HOME)} aria-label={`${t('title')}: ${t('openOverview')}`}>
-        {t('title')}<span aria-hidden="true">.</span>
+        <span className="dt-brand-symbol"><NavigationIcon name="execution" /></span>{t('title')}
       </button>
       <span className="dt-repository">{state?.setup.accounts?.repository ?? t('opsSubtitle')}</span>
     </div>
@@ -157,14 +158,14 @@ function Header({ masterId }: { masterId: string | undefined }) {
         <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
           onChange={event => { setQuery(event.target.value); show() }} />
         <Button type="submit" className="dt-search-submit" size="sm" variant="ghost" disabled={!query.trim()}
-          aria-disabled={searching || undefined}>{t('searchLabel')}</Button>
+          aria-disabled={searching || undefined} aria-label={t('searchLabel')} icon={<Icon name="chevron-right" />} />
         {searching && <div className="dt-search-progress" role="status">{t('searchPending')}</div>}
         {result && <SearchResults result={result.value} query={result.query} onClose={() => { show() }} />}
       </form>
       <Button variant="ghost" size="sm" icon={<Icon name="question" />} aria-label={t('glossary')} title={t('glossary')} aria-haspopup="dialog"
         onClick={() => setGlossary(true)} />
-      <Button variant="primary" size="sm" icon={<Icon name="session" size={14} />} disabled={!masterId}
-        onClick={() => { if (masterId) openSession(masterId).catch(failure => notify(errorText(failure))) }}>{t('openMaster')}</Button>
+      <Button className="dt-open-master" variant="primary" size="sm" icon={<Icon name="session" size={18} />} aria-label={t('openMaster')} disabled={!masterId}
+        onClick={() => { if (masterId) openSession(masterId).catch(failure => notify(errorText(failure))) }}><span>{t('openMaster')}</span></Button>
     </div>
     <Glossary open={glossary} onClose={() => setGlossary(false)} />
   </header>
@@ -173,12 +174,21 @@ function Header({ masterId }: { masterId: string | undefined }) {
 function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab: Tab) => void; deploymentForm: DeploymentForm }) {
   const { t } = usePanel()
   const { state, error, reload } = usePanelData()
-  // Keep the active tab scrolled into view on narrow screens when routes change via links.
-  useEffect(() => { document.getElementById(`dt-tab-${route.page}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [route.page])
+  const activeTab = primaryTab(route)
+  const isSettingsDetail = route.page === 'settings' && route.query.group !== 'home'
+  const isAdminDetail = activeTab === 'admin' && (route.page !== 'admin' || route.query?.view === 'metrics')
+  const title = route.page === 'settings' ? ({ home: 'workspaceTitle.settings', source: 'settingsConnections', eval: 'settingsPermissions',
+    execution: 'settingsExecution', prompts: 'adminPrompts', deployment: 'adminDeployment' } as const)[route.query.group]
+    : route.page === 'admin' && route.query?.view === 'metrics' ? 'adminMetrics' : `workspaceTitle.${route.page}` as const
+  const intro = route.page === 'settings' ? ({ home: 'workspaceIntro.settings', source: 'settingsConnectionsHint', eval: 'settingsPermissionsHint',
+    execution: 'settingsExecutionHint', prompts: 'adminPromptsHint', deployment: 'adminDeploymentHint' } as const)[route.query.group]
+    : route.page === 'admin' && route.query?.view === 'metrics' ? 'adminMetricsHint' : `workspaceIntro.${route.page}` as const
+  useEffect(() => { document.getElementById(`dt-tab-${activeTab}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [activeTab])
   const waiting = error ? <p className="dt-error" role="alert">{error.message}</p> : <p className="dt-hint">{t('loading')}</p>
   const page = (() => {
     switch (route.page) {
       case 'overview': return <OverviewPage />
+      case 'admin': return <AdminPage metrics={route.query?.view === 'metrics'} />
       case 'source': return <SourceStatus />
       case 'trigger': return route.id !== undefined ? <ThreadPage key={route.id} id={route.id} target={route.query?.trigger} />
         : <TriggerStatus filter={route.query?.filter ?? 'subscribed'} />
@@ -191,18 +201,21 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
     }
   })()
   return <div className="dt-page">
+    <a className="dt-skip-link" href="#dt-page">{t('skipToContent')}</a>
     <div className="dt-column">
       <Header masterId={state?.masterId} />
       <div className="dt-workspace-nav">
-        <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
-          items={TABS.map(value => ({ value, label: t(`tab.${value}`), icon: <NavigationIcon name={value} />, id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
+        <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={activeTab} onChange={openTab}
+          items={TABS.map(value => ({ value, label: t(`nav.${value}`), icon: <NavigationIcon name={value} />, id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
         <ConnectionStatus />
       </div>
       {error && state && <p className="dt-error dt-stale-banner" role="status">{t('staleData')} {error.message}</p>}
-      <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${route.page}`} className={route.page === 'overview' ? 'dt-main dt-ops-overview' : 'dt-main'}>
+      <main id="dt-page" role="tabpanel" tabIndex={-1} aria-labelledby={`dt-tab-${activeTab}`} data-section={activeTab}
+        className={route.page === 'overview' ? 'dt-main dt-ops-overview' : 'dt-main'}>
+        {(isSettingsDetail || isAdminDetail) && <HubBack admin={isAdminDetail} />}
         {!route.id && <div className="dt-workspace-heading">
-          <h1>{t(`workspaceTitle.${route.page}`)}</h1>
-          <p>{t(`workspaceIntro.${route.page}`)}</p>
+          <h1>{t(title)}</h1>
+          <p>{t(intro)}</p>
         </div>}
         {page}
       </main>
@@ -214,7 +227,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
 export function App({ t, openSession, deploymentForm, liveEvents = false }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
   useEffect(() => { remember(location) }, [location])
-  // Preserve the last opened settings group across navigation so the Settings tab reopens at it.
+  // Keep stored history compatible while top-level navigation opens a predictable section home.
   const move = useCallback((next: (current: Location) => Pick<Location, 'route' | 'stack'>) =>
     setLocation(current => ({ ...next(current), group: lastSettingsGroup(current) })), [])
   /** Navigates to `route`; `replace` swaps the current entry (filters, paging) instead of pushing a back step. */
@@ -222,7 +235,7 @@ export function App({ t, openSession, deploymentForm, liveEvents = false }: AppP
     stack: replace ? current.stack : [...current.stack, current.route].slice(-20) })), [move])
   const back = useCallback(() => move(current => ({ route: current.stack.at(-1) ?? HOME, stack: current.stack.slice(0, -1) })), [move])
   const openTab = useCallback((tab: Tab) => move(current => ({ stack: [], route: tab === 'settings'
-    ? settingsRoute(lastSettingsGroup(current)) : { page: tab, id: undefined } })), [move])
+    ? SETTINGS_HOME : { page: tab, id: undefined } })), [move])
   return <PanelProvider t={t} liveEvents={liveEvents} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
     <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} />
   </PanelProvider>

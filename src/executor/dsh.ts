@@ -476,7 +476,8 @@ export class DshExecutor implements Executor {
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') { this.launchStamps.delete(assignmentId); return }
     const budget = this.host.budgetAllowed?.(ticket.id)
-    if (budget && !budget.allowed) throw new Later(`Budget limit exceeded (${budget.reason ?? 'limit'})`)
+    if (budget && !budget.allowed) throw new Later(budget.reason === 'daily_cost_unknown'
+      ? 'USD budget cannot be verified (unpriced usage)' : `Budget limit exceeded (${budget.reason ?? 'limit'})`)
     let token: symbol
     try { token = this.slots.reserve(ticketId, 'launch') } catch (error) { if (error instanceof Later) this.probe.count('launch_slot_denied'); throw error }
     this.sampleSlots()
@@ -515,7 +516,8 @@ export class DshExecutor implements Executor {
         const sessionId = workerSessionId(ticketId)
         if (wakeToken === undefined && !this.running(ticket)) {
           const budget = this.host.budgetAllowed?.(ticket.id)
-          if (budget && !budget.allowed) throw new Later(`Budget limit exceeded (${budget.reason ?? 'limit'})`)
+          if (budget && !budget.allowed) throw new Later(budget.reason === 'daily_cost_unknown'
+            ? 'USD budget cannot be verified (unpriced usage)' : `Budget limit exceeded (${budget.reason ?? 'limit'})`)
           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
           wakeToken = this.slots.reserve(ticketId, person ? 'person' : 'wake'); this.sampleSlots()

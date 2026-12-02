@@ -1,4 +1,3 @@
-import { MetricsPanel } from './metrics.tsx'
 /** Overview page: pending Tickets requiring human action, active system problems, 24-hour flow counts, and Executor load. */
 import type { ReactNode } from 'react'
 import { usePoll, type Problem } from './api.ts'
@@ -136,7 +135,8 @@ export function OverviewPage() {
         </Section>
       </aside>
     </div>
-    {data.metrics && <MetricsPanel metrics={data.metrics} t={t} />}
-    {!data.metrics && data.metricsState === 'failed' && <Section title={t('metricsTitle')}><Hint>{t('metricsSnapshotFailed')}</Hint></Section>}
+    <div className="dt-overview-admin"><div><h2>{t('adminMetrics')}</h2><p>{t('overviewAdminHint')}</p></div>
+      <Button variant="ghost" icon={<Icon name="chevron-right" />} onClick={() => navigate({ page: 'admin', query: { view: 'metrics' } })}>
+        {t('overviewAdminAction')}</Button></div>
   </>
 }

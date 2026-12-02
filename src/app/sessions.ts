@@ -20,7 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import type { Pricing, TokenUsage } from '../infra/metrics.ts'
+import { usageCost, type Pricing, type TokenUsage } from '../infra/metrics.ts'
 import type { Probe } from '../infra/metrics-probe.ts'
 
 /** Host dependencies used by `Sessions`. */
@@ -40,7 +40,7 @@ export interface SessionsHost {
   /** Optional model pricing resolver for cost attribution; unconfigured leaves `costUsd` as `null`. */
   readonly pricing?: Pricing | ((sessionId: string, component: 'coordinator' | 'worker' | 'subagent') => Pricing | undefined)
   /** Optional usage/spend hook invoked after each usage report is observed. */
-  readonly onUsage?: (info: { sessionId: string; component: 'coordinator' | 'worker' | 'subagent'; usage?: TokenUsage; costUsd: number | null }) => void
+  readonly onUsage?: (info: { sessionId: string; ticketId?: string; component: 'coordinator' | 'worker' | 'subagent'; usage?: TokenUsage; costUsd: number | null }) => void
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
@@ -124,23 +124,29 @@ export class Sessions {
     // Bounded stable settlement identities (LRU at 10k), not object identities: reconstructed/replayed events within the window must not bill twice.
     const counted = new Set<string>()
     ctx.on('session/event', (session, event) => {
-      if (event.type === 'assistant/message' && this.host.probe?.enabled) {
+      if (event.type === 'assistant/message' && (this.host.probe?.enabled || this.host.onUsage)) {
         const known = ctx.agents.get(session.id)
         const bound = known ? this.bindings.get(known) : undefined
-        const component = session.id === this.host.masterId ? 'coordinator' : bound?.subagent ? 'subagent' : bound && known && this.ticketOf(known) ? 'worker' : undefined
+        const ticketId = bound?.subagent ? this.host.store.get(KV.sessions.worker(session.id))
+          : bound && known ? this.ticketOf(known)?.id : undefined
+        const component = session.id === this.host.masterId ? 'coordinator' : bound?.subagent ? 'subagent' : ticketId ? 'worker' : undefined
         if (component) {
           const identity = JSON.stringify([session.id, event.data.turn, event.data.step, event.data.message.id])
           if (!counted.has(identity)) {
             if (counted.size >= 10_000) {
-              this.host.probe.count('usage_identity_overflow')
+              this.host.probe?.count('usage_identity_overflow')
               counted.delete(counted.keys().next().value!)
             }
             counted.add(identity)
             const usage = event.data.usage
             const normalized = usage && { inputCacheMiss: usage.inputTokens, inputCacheHit: usage.cacheReadTokens, output: usage.outputTokens, cacheWrite: usage.cacheWriteTokens, reasoning: usage.reasoningTokens }
-            const pricing = typeof this.host.pricing === 'function' ? this.host.pricing(session.id, component) : this.host.pricing
-            const recorded = this.host.probe.usage(component, normalized, pricing)
-            this.host.onUsage?.({ sessionId: session.id, component, usage: normalized, costUsd: recorded?.costUsd ?? null })
+            let pricing: Pricing | undefined
+            try { pricing = typeof this.host.pricing === 'function' ? this.host.pricing(session.id, component) : this.host.pricing }
+            catch { this.host.probe?.count('metrics_error') }
+            // Budget accounting must not depend on a diagnostic collector being present or healthy.
+            const costUsd = usageCost(normalized ?? {}, pricing)
+            this.host.probe?.usage(component, normalized, pricing)
+            this.host.onUsage?.({ sessionId: session.id, ...(ticketId ? { ticketId } : {}), component, usage: normalized, costUsd })
           } else {
             counted.delete(identity)
             counted.add(identity)

@@ -145,6 +145,7 @@ export class Store implements Repositories {
               reasoning_tokens INTEGER NOT NULL DEFAULT 0,
               cost_usd REAL NOT NULL DEFAULT 0,
               calls INTEGER NOT NULL DEFAULT 0,
+              unknown_cost_calls INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (day, scope)
             ) WITHOUT ROWID;
             CREATE VIRTUAL TABLE IF NOT EXISTS trigger_fts USING fts5(id UNINDEXED, text, url, tokenize='trigram');
@@ -259,6 +260,13 @@ export class Store implements Repositories {
     this.db.exec('CREATE INDEX IF NOT EXISTS thread_last_at ON thread(last_at DESC)')
     if (!columns('effect').has('generation')) {
       this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+      altered = true
+    }
+    if (!columns('budget_usage').has('unknown_cost_calls')) {
+      this.db.exec('ALTER TABLE budget_usage ADD COLUMN unknown_cost_calls INTEGER NOT NULL DEFAULT 0')
+      // Older rows mixed unknown prices into a zero contribution. Even a positive sum cannot establish that
+      // every historical call was priced, so retain the total while marking its coverage as unverified.
+      this.db.exec('UPDATE budget_usage SET unknown_cost_calls = calls WHERE calls > 0')
       altered = true
     }
     if (altered) this.stmts.clear()

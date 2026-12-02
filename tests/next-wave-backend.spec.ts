@@ -307,7 +307,7 @@ describe('B4: GithubWebhookIntake durable dedup, PR auto-binding, and CI trigger
     expect(dup).toEqual({ status: 200, body: { accepted: true, duplicate: true } })
     expect(bound).toHaveLength(1)
 
-    // synchronize updates KV.github.ci(88)
+    // synchronize leaves the authoritative polling snapshot untouched
     const prSync = Buffer.from(JSON.stringify({
       action: 'synchronize',
       repository: { full_name: 'acme/widgets', default_branch: 'main' },
@@ -318,7 +318,7 @@ describe('B4: GithubWebhookIntake durable dedup, PR auto-binding, and CI trigger
       },
     }))
     expect(intake2.handle({ 'x-github-event': 'pull_request', 'x-github-delivery': 'del-sync', 'x-hub-signature-256': sign(prSync, secret) }, prSync).status).toBe(200)
-    expect(store.get(KV.github.ci(88))?.fingerprint).toBe('webhook:pending:bbbb2222')
+    expect(store.get(KV.github.ci(88))).toBeUndefined()
 
     // check_suite completed (failure) -> synthesizes ciTrigger for PR #88 & wakes pass
     const csFail = Buffer.from(JSON.stringify({
@@ -335,7 +335,7 @@ describe('B4: GithubWebhookIntake durable dedup, PR auto-binding, and CI trigger
     expect(passes).toBe(passesBefore + 1)
     expect(received.at(-1)?.meta).toMatchObject({ ci: true, number: 88, isPr: true })
 
-    // workflow_run completed (success) on PR #88 -> recovery ciTrigger
+    // One successful workflow is a partial observation, not aggregate PR recovery
     const wfPass = Buffer.from(JSON.stringify({
       action: 'completed',
       repository: { full_name: 'acme/widgets', default_branch: 'main' },
@@ -345,7 +345,8 @@ describe('B4: GithubWebhookIntake durable dedup, PR auto-binding, and CI trigger
       },
     }))
     expect(intake2.handle({ 'x-github-event': 'workflow_run', 'x-github-delivery': 'del-wf-pass', 'x-hub-signature-256': sign(wfPass, secret) }, wfPass).body).toMatchObject({ ciTriggered: 1 })
-    expect(received.at(-1)?.text).toContain('CI passed on PR #88')
+    expect(received.at(-1)?.text).toContain('conclusion "success" for PR #88')
+    expect(received.at(-1)?.text).toContain('not verified')
 
     // Default branch workflow_run failure -> recovery emits branchCiTrigger
     const mainFail = Buffer.from(JSON.stringify({

@@ -52,7 +52,9 @@ export class Probe {
     })
   }
   usage(component: string, usage: TokenUsage | undefined, pricing?: Pricing): { costUsd: number | null } | undefined {
-    const resolved = pricing ?? (typeof this.pricing === 'function' ? this.pricing(component) : this.pricing)
+    let resolved: Pricing | undefined
+    try { resolved = pricing ?? (typeof this.pricing === 'function' ? this.pricing(component) : this.pricing) }
+    catch { this.count('metrics_error') }
     let result: { costUsd: number | null } | undefined
     this.safe(m => {
       const recorded = m.recordUsage(usage ?? {}, resolved, component)

@@ -22,6 +22,10 @@ export class SettingsConflict extends Error {}
 const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
+/** Missing and null both mean unlimited; a model must not change the operator's limits. */
+const budget = ({ executor }: SettingsValue) => JSON.stringify([
+  executor.dailyTokenLimit ?? null, executor.dailyCostUsdLimit ?? null, executor.perTicketTokenLimit ?? null,
+])
 
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
@@ -41,8 +45,12 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
   executor: {
     parse: value => ExecutorConfigSchema.parse(value),
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
-    // Only the management panel may modify shell execution paths or commands.
-    guard: (current, candidate, origin) => { if (origin !== 'panel' && environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment') },
+    // Only the management panel may modify shell execution paths, commands or usage limits.
+    guard: (current, candidate, origin) => {
+      if (origin === 'panel') return
+      if (environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment')
+      if (budget(current) !== budget(candidate)) throw new UserError('panelOnlyBudget')
+    },
   },
   source: {
     parse: (value, sources, id) => sources.validate(id, z.object({ enabled: z.boolean(), config: z.unknown() }).parse(value)),

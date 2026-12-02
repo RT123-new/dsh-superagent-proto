@@ -68,6 +68,8 @@ export class Effects {
   private readonly handlers = new Map<EffectKind, Handler<never>>()
   private readonly health = new Map<EffectKind, HealthEntry>()
   private readonly tasks = new Set<Task>()
+  /** Reply attempts whose outcome could not be written; retry persistence, never the provider operation. */
+  private readonly unsettledReplies = new Map<string, Row>()
   /** Kinds whose last dispatch failed; the next dispatch that succeeds refreshes their health. */
   private readonly broken = new Set<EffectKind>()
   private seq: number
@@ -246,11 +248,13 @@ export class Effects {
   }
   /** Whether the row's last attempt was interrupted before its outcome was recorded (duplicate remote effect possible on retry). */
   attemptUnknown(kind: EffectKind, key: string): boolean {
+    if (kind === 'reply' && this.unsettledReplies.has(key)) return true
     const row = this.store.db.prepare('SELECT error FROM effect WHERE kind = ? AND key = ?').get(kind, key)
     return typeof row?.error === 'string' && hasMarker(row.error, ATTEMPT_UNKNOWN)
   }
   /** A running or crash-uncertain attempt cannot be withdrawn as if its provider contact never happened. */
   attemptUnsettled(kind: EffectKind, key: string): boolean {
+    if (kind === 'reply' && this.unsettledReplies.has(key)) return true
     const row = this.store.db.prepare('SELECT error FROM effect WHERE kind = ? AND key = ?').get(kind, key)
     return [...this.tasks].some(task => task.kind === kind && task.key === key)
       || (typeof row?.error === 'string' && (hasMarker(row.error, ATTEMPT_STARTED) || hasMarker(row.error, ATTEMPT_UNKNOWN)))
@@ -288,6 +292,7 @@ export class Effects {
     if (!this.started || this.stopped || this.closing()) return
     for (const [kind, handler] of this.handlers) {
       try {
+        if (kind === 'reply') this.parkUnsettledReplies()
         const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
         const rows = (handler.ordered
@@ -304,10 +309,34 @@ export class Effects {
       } catch (error) { this.failed(kind, error) }
     }
   }
+  /** Reconcile failed local settlement once SQLite recovers, preserving the original generation and receipt. */
+  private parkUnsettledReplies(): void {
+    for (const [key, row] of this.unsettledReplies) {
+      this.store.atomic(() => {
+        const own = ['reply', key, row.seq, row.generation] as const
+        const current = this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? AND key = ? AND seq = ? AND generation = ?').get(...own)
+        if (!current) return // A newer, explicitly authorized generation or a settled receipt owns this key now.
+        const receipt = this.store.receipts.get(key)
+        if (receipt && receipt.status !== 'pending') {
+          this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ? AND seq = ? AND generation = ?').run(...own)
+          return
+        }
+        this.store.receipts.markProviderContact(key)
+        this.store.db.prepare('UPDATE effect SET error = ?, attempts = MAX(attempts, ?), due = ? WHERE kind = ? AND key = ? AND seq = ? AND generation = ?')
+          .run(`blocked:unknown_outcome: local delivery outcome could not be persisted ${ATTEMPT_UNKNOWN}`,
+            row.attempts + 1, this.now() + BLOCKED_RECHECK_MS, ...own)
+      })
+      // A failed transaction leaves the guard in place. A later pump retries only this local repair.
+      this.unsettledReplies.delete(key)
+    }
+  }
   private run(kind: EffectKind, handler: Handler<never>, row: Row): void {
     const task: Task = { kind, key: row.key, generation: row.generation, done: Promise.resolve() }
     task.done = this.attempt(kind, handler, row)
-      .catch((error: unknown) => { this.failed(kind, error) })
+      .catch((error: unknown) => {
+        if (kind === 'reply' && handler.markAttempt) this.unsettledReplies.set(row.key, row)
+        this.failed(kind, error)
+      })
       .finally(() => { this.tasks.delete(task); this.kick() })
     this.tasks.add(task)
   }

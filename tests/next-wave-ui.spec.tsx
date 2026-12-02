@@ -174,13 +174,18 @@ describe('C5: DeploymentPage Operations & Maintenance controls (EN & ZH)', () =>
     expect(server.requests.some(r => r.path === 'store/prune' && (r.body as { dryRun?: boolean })?.dryRun === false)).toBe(true)
     expect(text()).toContain(dict.pruneModeApplied)
 
-    // 3. Preview & Clean Ended Workspaces
+    // 3. Zero days is an explicit immediate eligibility window, not the default fourteen days.
+    await type(field<HTMLInputElement>(dict.pruneWsDaysLabel), '0')
     await click(dict.pruneWsPreview)
-    expect(server.requests.some(r => r.path === 'executor/prune-workspaces' && (r.body as { dryRun?: boolean })?.dryRun === true)).toBe(true)
+    expect(server.requests.find(r => r.path === 'executor/prune-workspaces' && (r.body as { dryRun?: boolean })?.dryRun === true)?.body)
+      .toEqual({ olderThanDays: 0, dryRun: true })
 
     await click(dict.pruneWsRun)
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(dict.pruneWsConfirm.replace('{days}', '0'))
+    expect(server.requests.some(r => r.path === 'executor/prune-workspaces' && (r.body as { dryRun?: boolean })?.dryRun === false)).toBe(false)
     await click(dict.confirm)
-    expect(server.requests.some(r => r.path === 'executor/prune-workspaces' && (r.body as { dryRun?: boolean })?.dryRun === false)).toBe(true)
+    expect(server.requests.find(r => r.path === 'executor/prune-workspaces' && (r.body as { dryRun?: boolean })?.dryRun === false)?.body)
+      .toEqual({ olderThanDays: 0, dryRun: false })
 
     // 4. Download Redacted Diagnostics
     await click(dict.diagnosticsDownload)

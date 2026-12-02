@@ -393,6 +393,7 @@ export function blockedItem(
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (!LOOPBACK_HOSTS.has(ctx.webServer.host.toLowerCase())) throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
+  const streams = new Set<() => void>()
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const controller = new AbortController()
@@ -425,44 +426,67 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         await runtime.ready
         if ((req.method ?? 'GET') === 'GET' && url.pathname === '/orchestrator/api/events') {
           if (!runtime.events) { json(res, 404, { error: 'Event stream unavailable' }); return }
+          if (controller.signal.aborted || res.destroyed || res.writableEnded) return
           const rawSince = (Array.isArray(req.headers['last-event-id']) ? req.headers['last-event-id'][0] : req.headers['last-event-id'])
             ?? url.searchParams.get('since') ?? undefined
           const lastEventId = rawSince !== undefined && /^\d+$/.test(rawSince) ? Number(rawSince) : undefined
           let unsubscribe: (() => void) | undefined
           let heartbeat: ReturnType<typeof setInterval> | undefined
           let headersSent = false
+          let closed = false
           const backlog: string[] = []
-          const cleanup = () => {
+          let settle!: () => void
+          const finished = new Promise<void>(resolve => { settle = resolve })
+          const cleanup = (destroy = false) => {
+            if (closed) return
+            closed = true
             clearInterval(heartbeat)
             unsubscribe?.()
             unsubscribe = undefined
-            if (!res.writableEnded) res.end()
+            streams.delete(stop)
+            controller.signal.removeEventListener('abort', stop)
+            res.off?.('error', broken)
+            // A stalled peer must not retain a potentially growing ServerResponse buffer.
+            if (destroy && !res.destroyed) res.destroy()
+            else if (!res.writableEnded && !res.destroyed) res.end()
+            settle()
+          }
+          const stop = () => { cleanup() }
+          const broken = () => { cleanup(true) }
+          const write = (frame: string) => {
+            if (closed) return
+            try { if (res.write(frame) === false) cleanup(true) } catch { cleanup(true) }
           }
           unsubscribe = runtime.events.subscribe(event => {
-            if (controller.signal.aborted || res.writableEnded) { cleanup(); return }
+            if (controller.signal.aborted || res.writableEnded || res.destroyed) { cleanup(); return }
             const frame = `event: ${event.kind}\nid: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`
             if (!headersSent) { backlog.push(frame); return }
-            try { res.write(frame) } catch { cleanup() }
+            write(frame)
           }, { lastEventId })
           if (!unsubscribe) { json(res, 503, { error: 'Too many event stream clients' }); return }
-          res.writeHead(200, {
-            'content-type': 'text/event-stream; charset=utf-8',
-            'cache-control': 'no-cache, no-store',
-            connection: 'keep-alive',
-            'x-content-type-options': 'nosniff',
-          })
-          headersSent = true
-          res.write(`event: ready\nid: ${runtime.events.latestId()}\ndata: {}\n\n${backlog.join('')}`)
-          heartbeat = setInterval(() => {
-            if (controller.signal.aborted || res.writableEnded) { cleanup(); return }
-            try { res.write(': keepalive\n\n') } catch { cleanup() }
-          }, 25_000)
-          heartbeat.unref?.()
-          await new Promise<void>(resolve => {
-            const done = () => { cleanup(); resolve() }
-            if (controller.signal.aborted) done()
-            else controller.signal.addEventListener('abort', done, { once: true })
-          })
+          streams.add(stop)
+          controller.signal.addEventListener('abort', stop, { once: true })
+          res.on?.('error', broken)
+          try {
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache, no-store',
+              connection: 'keep-alive',
+              'x-content-type-options': 'nosniff',
+            })
+            headersSent = true
+            // Replay before the current cursor so Last-Event-ID never moves backwards on reconnect.
+            for (const frame of backlog) write(frame)
+            write(`event: ready\nid: ${runtime.events.latestId()}\ndata: {}\n\n`)
+            if (!closed) {
+              heartbeat = setInterval(() => {
+                if (controller.signal.aborted || res.writableEnded || res.destroyed) { cleanup(); return }
+                write(': keepalive\n\n')
+              }, 25_000)
+              heartbeat.unref?.()
+            }
+            await finished
+          } finally { cleanup() }
           return
         }
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
@@ -478,5 +502,8 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         res.off?.('close', onResClose)
       }
     } })]
-  return () => { for (const dispose of disposers) dispose() }
+  return () => {
+    for (const stop of [...streams]) stop()
+    for (const dispose of disposers) dispose()
+  }
 }

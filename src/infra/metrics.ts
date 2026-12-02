@@ -194,6 +194,17 @@ export const COMPONENTS = ['coordinator', 'worker', 'subagent', 'unknown', 'othe
 interface ComponentTokens { reports: number; sums: Record<(typeof CATS)[number], number>; known: Record<(typeof CATS)[number], number>; unknown: Record<(typeof CATS)[number], number> }
 const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
 
+/** Pure per-observation cost calculation, shared by accounting and optional diagnostics. Missing billing fields stay unknown. */
+export function usageCost(usage: TokenUsage, pricing?: Pricing): number | null {
+  if (!pricing || ![pricing.inputCacheHitPerM, pricing.inputCacheMissPerM, pricing.outputPerM].every(valid)
+    || (pricing.cacheWritePerM !== undefined && !valid(pricing.cacheWritePerM))
+    || !CATS.every(category => valid(usage[category])) || !valid(usage.cacheWrite)
+    || (usage.cacheWrite > 0 && pricing.cacheWritePerM === undefined)) return null
+  const cost = (usage.inputCacheHit! * pricing.inputCacheHitPerM + usage.inputCacheMiss! * pricing.inputCacheMissPerM
+    + usage.output! * pricing.outputPerM + usage.cacheWrite * (pricing.cacheWritePerM ?? 0)) / 1e6
+  return valid(cost) ? cost : null
+}
+
 export interface MetricsOptions { mono?: MonoClock; wall?: WallClock; window?: number }
 
 /** The collector: bounded stage series, counters, queue gauges, slot pools and token accounting behind one snapshot. */
@@ -280,19 +291,13 @@ export class Metrics {
     comp.reports++
     for (const c of CATS) { const v = usage[c]; if (valid(v)) { comp.sums[c] += v; comp.known[c]++ } else comp.unknown[c]++ }
     const t = this.tokens; t.reports++
-    let allKnown = true
     for (const c of CATS) {
       const v = usage[c]
-      if (valid(v)) { t.sums[c] += v; t.known[c]++ } else { t.unknown[c]++; allKnown = false }
+      if (valid(v)) { t.sums[c] += v; t.known[c]++ } else t.unknown[c]++
     }
     for (const c of EXTRA) { const v = usage[c]; if (valid(v)) { t.extra[c] += v; t.extraKnown[c]++ } }
-    const writes = usage.cacheWrite
-    const writeOk = valid(writes) ? (writes === 0 || pricing?.cacheWritePerM !== undefined) : writes === undefined || writes === null ? true : false
-    // Absent cache writes are unknown. Provider-backed normalization must pass an explicit zero when absence means no billing.
-    const writeUnknown = writes === null || writes === undefined
-    if (!pricing || ![pricing.inputCacheHitPerM, pricing.inputCacheMissPerM, pricing.outputPerM].every(valid) || (pricing.cacheWritePerM !== undefined && !valid(pricing.cacheWritePerM)) || !allKnown || !writeOk || writeUnknown) { t.costUnknown++; return { costUsd: null } }
-    const cost = (usage.inputCacheHit! * pricing.inputCacheHitPerM + usage.inputCacheMiss! * pricing.inputCacheMissPerM + usage.output! * pricing.outputPerM + (valid(writes) ? writes * (pricing.cacheWritePerM ?? 0) : 0)) / 1e6
-    if (!valid(cost)) { t.costUnknown++; return { costUsd: null } }
+    const cost = usageCost(usage, pricing)
+    if (cost === null) { t.costUnknown++; return { costUsd: null } }
     t.costUsd += cost; t.costKnown++
     return { costUsd: cost }
   }

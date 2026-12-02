@@ -213,7 +213,7 @@ describe('audit core & storage fixes', () => {
     expect(outbox.status('r-exp')).toBe('sent')
   })
 
-  it('3a. Store.delivered + AgentDelivery records only on session/event user/message (or inject), survives missing JSONL history, and clears on session recreation', async () => {
+  it('3a. Store.delivered + AgentDelivery records consumed/injected messages after their persistence barrier and clears on session recreation', async () => {
     const { store } = tempStore()
     const ctx = new Context()
     const inbox = { nextTurn: [] as unknown[], nextStep: [] as unknown[], remove: () => true }
@@ -241,11 +241,11 @@ describe('audit core & storage fixes', () => {
     await delivery.send(agent, 'req-1', 'hello', 'steer', signal)
     expect(steer).toHaveBeenCalledTimes(2)
 
-    // Once user/message commits via session/event, ledger persists it across fresh AgentDelivery/empty JSONL log!
+    // Publishing user/message queues a JSONL write; its durability barrier must finish before the ledger records it.
     const committed = inbox.nextStep[0]!
     inbox.nextStep.length = 0
     ctx.emit('session/event', agent.session, { type: 'user/message', seq: SessionSeq(1), time: 1, surfaceOp: 'append', data: committed } as SessionEvent)
-    expect(store.delivered.has(sessionId, messageId('req-1'))).toBe(true)
+    await vi.waitFor(() => expect(store.delivered.has(sessionId, messageId('req-1'))).toBe(true))
 
     const delivery2 = new AgentDelivery(ctx as never, store.delivered)
     const agent2 = { ...agent, session: {} } as unknown as Agent
@@ -254,7 +254,7 @@ describe('audit core & storage fixes', () => {
     await delivery2.send(agent2, 'req-1', 'hello', 'steer', signal)
     expect(steer).toHaveBeenCalledTimes(2)
 
-    // Inject mode records immediately in ledger; clear() resets ledger for recreated sessions.
+    // Awaited inject delivery has crossed its persistence barrier; clear() resets ledger for recreated sessions.
     await delivery2.send(agent2, 'notice-1', '{}', { inject: 'note' }, signal)
     expect(store.delivered.has(sessionId, messageId('notice-1'))).toBe(true)
     store.delivered.clear(sessionId)

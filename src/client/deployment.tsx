@@ -66,7 +66,7 @@ function MaintenanceCard() {
     if (!dryRun) notify(summary)
   })
   const runPruneWorkspaces = (dryRun: boolean) => run(async () => {
-    const olderThanDays = Math.max(0, Math.min(3650, Math.floor(Number(wsDays) || 14)))
+    const olderThanDays = parsedWsDays
     const res = await call('POST executor/prune-workspaces', { body: { olderThanDays, dryRun } })
     const summary = t('pruneWsSummary', {
       mode: t(res.dryRun ? 'pruneModePreview' : 'pruneModeApplied'),
@@ -95,7 +95,8 @@ function MaintenanceCard() {
   })
 
   const parsedPruneDays = Math.max(1, Math.min(3650, Math.floor(Number(pruneDays) || 30)))
-  const parsedWsDays = Math.max(0, Math.min(3650, Math.floor(Number(wsDays) || 14)))
+  const parsedWsDays = wsDays.trim() && Number.isFinite(Number(wsDays))
+    ? Math.max(0, Math.min(3650, Math.floor(Number(wsDays)))) : 14
 
   return <Section title={t('maintenanceTitle')} hint={t('maintenanceHint')}>
     {error && <p className="dt-error" role="alert">{error}</p>}
@@ -134,10 +135,12 @@ function MaintenanceCard() {
 /** Deployment configuration form; falls back to read-only display when DSH config forms are unavailable or read-only. */
 export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup: SetupView; form: DeploymentForm; accounts?: boolean }) {
   const { t, notify } = usePanel()
+  const { state } = usePanelData()
   const snapshot = form?.state
   const editable = snapshot?.status === 'ready' && snapshot.writable
   // Pass `revision` only while DSH serves writable values so a draft started before `ready` rebases once writable.
-  const draft = useDraft({ saved: limitsOf(editable ? snapshot.value : setup.machine), revision: editable ? snapshot.revision : undefined,
+  const draft = useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? setup.machine.stateDir}/deployment`,
+    saved: limitsOf(editable ? snapshot.value : setup.machine), revision: editable ? snapshot.revision : undefined,
     reload: async () => {},
     save: async (value, revision, base) => {
       const ops: Op[] = MACHINE_LIMITS.filter(key => value[key].trim() !== base[key].trim())
@@ -151,8 +154,10 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
   const readOnlyHint = !form ? t('deploymentNoForms') : snapshot?.mode === 'memory' ? t('deploymentReadOnly')
     : snapshot?.status === 'loading' ? t('loading') : snapshot?.status === 'unavailable' ? t('deploymentUnavailable')
     : !editable ? t('deploymentReadOnly') : undefined
+  // A retained edit remains recoverable, but read-only clients must display the actual machine values.
+  const displayed = editable ? draft.value : limitsOf(setup.machine)
   const limit = (key: typeof MACHINE_LIMITS[number], label: string) => <Field label={label}>
-    <Input type="number" min={LIMITS[key].min} max={LIMITS[key].max} step={1} value={draft.value[key]} disabled={!editable}
+    <Input type="number" min={LIMITS[key].min} max={LIMITS[key].max} step={1} value={displayed[key]} disabled={!editable}
       onChange={event => draft.edit({ ...draft.value, [key]: event.target.value })} />
   </Field>
   const feishu = accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
@@ -193,7 +198,7 @@ function PluginPage({ form }: { form: DeploymentForm }) {
   const { t } = usePanel()
   const { state, error } = usePanelData()
   return <div className="dt-embedded">
-    {state ? <DeploymentPage setup={state.setup} form={form} accounts />
+    {state ? <DeploymentPage key={state.masterId ?? state.setup.machine.stateDir} setup={state.setup} form={form} accounts />
       : error ? <p className="dt-error" role="alert">{error.message}</p> : <p className="dt-hint">{t('loading')}</p>}
   </div>
 }

@@ -113,6 +113,7 @@ export interface PanelServer {
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
   unavailable: Array<{ decisionId: string; thread?: ThreadRow; triggerId: string }>
   budget: ApiResponse<'GET budget'>
+  metricsState?: ApiResponse<'GET overview'>['metricsState']
 }
 export let server: PanelServer
 
@@ -185,6 +186,7 @@ const overviewView = (): ApiResponse<'GET overview'> => {
   const { problem, feishuProblem } = server.setup
   const setup = problem ?? feishuProblem
   return {
+    ...server.metricsState ? { metricsState: server.metricsState } : {},
     problems: [...setup ? [{ kind: 'setup' as const, ...setup }] : [],
       ...KINDS.some(kind => server.settings.sources[kind.kind]?.enabled !== false) ? [] : [{ kind: 'no-source' as const }],
       ...feishuProblem || server.settings.sources.feishu?.enabled === false ? [] : [{ kind: 'source-error' as const, source: { id: 'feishu',

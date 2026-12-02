@@ -125,7 +125,10 @@ export class Runtime extends Service implements SourceHost {
       const board = this.board
       const events = this.events = new EventBus()
       const budget = this.budget = new BudgetGuard(store, () => store.settings(), board.claim('budget', { state: 'ready', detail: 'Within budget' }),
-        status => { events.publish('budget', status.exceeded ? 'exceeded' : 'warning', { reason: status.reason ?? null, todayTokens: status.summary.today.tokens, todayCostUsd: status.summary.today.costUsd }) })
+        status => { events.publish('budget', status.reason === 'daily_cost_unknown' ? 'unverified' : status.exceeded ? 'exceeded' : 'warning', {
+          reason: status.reason ?? null, todayTokens: status.summary.today.tokens, todayCostUsd: status.summary.today.costUsd,
+          todayUnknownCostCalls: status.summary.costCoverage?.todayUnknownCalls ?? status.summary.today.unknownCostCalls ?? 0,
+        }) })
       const effects = this.effects = new Effects(store, board, undefined, probe, undefined, () => this.closing())
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
         // Sync source member lists once startup completes when a source plugin loads dynamically.
@@ -189,6 +192,7 @@ export class Runtime extends Service implements SourceHost {
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, probe, arrival: { note: id => timeline.arrived(id), drop: id => timeline.abandoned(id) }, configured: () => setup.configured(), closing: () => this.closing() })
       this.webhook = new GithubWebhookIntake({
+        enabled: () => sources.instance('github')?.enabled === true,
         secret: () => options?.githubWebhookSecret ?? process.env.DSH_GITHUB_WEBHOOK_SECRET,
         repository: () => setup.configured() ? setup.deployment.repository : undefined,
         login: () => setup.configured() ? setup.deployment.github.login : undefined,
@@ -206,7 +210,7 @@ export class Runtime extends Service implements SourceHost {
         onAccepted: () => { passes.request() },
       })
       this.feishuWebhook = new FeishuWebhookIntake({
-        enabled: () => store.settings().sources.feishu?.enabled === true,
+        enabled: () => sources.instance('feishu')?.enabled === true,
         verificationToken: () => {
           const config = store.settings().sources.feishu?.config as { webhookVerificationToken?: string } | undefined
           return config?.webhookVerificationToken || process.env.DSH_FEISHU_WEBHOOK_VERIFICATION_TOKEN

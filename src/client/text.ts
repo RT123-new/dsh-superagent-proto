@@ -7,6 +7,13 @@ import type { Health } from '../sources/host.ts'
 import { reasonText, type Reason } from '../core/reasons.ts'
 
 export type T = Translate<DshSuperagentKey>
+/** A zero known subtotal does not mean free usage when some calls have no price. */
+export function usageText(t: T, usage: { tokens: number; costUsd: number; calls: number; unknownCostCalls?: number },
+  unknownCostCalls = usage.unknownCostCalls ?? 0): string {
+  const key = unknownCostCalls > 0 ? usage.costUsd > 0 ? 'usageCostPartial' : 'usageCostUnavailable' : 'budgetSpendLine'
+  return t(key, { tokens: usage.tokens.toLocaleString(t('lang')), cost: usage.costUsd.toFixed(4),
+    calls: usage.calls.toLocaleString(t('lang')), unknown: unknownCostCalls.toLocaleString(t('lang')) })
+}
 export const errorText = (failure: unknown): string => failure instanceof Error ? failure.message : String(failure)
 export const localized = (t: T, text: Localized | string | undefined): string =>
   typeof text === 'string' ? text : text ? text[t('lang') === 'en' ? 'en' : 'zh'] : ''

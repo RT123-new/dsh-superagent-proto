@@ -218,7 +218,7 @@ Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestra
 
 `Settings` (`src/app/settings.ts`) reads and writes revisioned settings blocks. `current` and `view` read them; `save(block, value, revision, origin)` validates a save; `pause(paused, origin)` changes the separate `paused` setting.
 
-Every save declares its origin: `panel`, `tool` or `sync`. Only `panel` can change the execution environment or fields listed in `SETUP_FIELDS` (`src/deployment.ts`).
+Every save declares its origin: `panel`, `tool` or `sync`. Only `panel` can change the execution environment, the daily token/USD or per-ticket token limits, or fields listed in `SETUP_FIELDS` (`src/deployment.ts`). Omitting a configured limit is a change, not a way to bypass this boundary; absent and explicit `null` limits both mean unlimited. Budget and experimental recovery changes appear in revision history.
 
 A Policy-version change calculates `policyEffects`, records which Tickets were notified, and calls `Engine.policyChanged`. `syncable` and `sync(id)` refresh a Source's Policy part. `refreshLabels(id)` refreshes display names.
 
@@ -234,7 +234,9 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 `Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
 
-`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
+`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived. The durable delivery ledger is updated only after the Session persistence flush succeeds; an in-memory event alone cannot prove that a message will survive a restart. A late flush from a replaced Session cannot repopulate the replacement's ledger.
+
+Model usage accounting runs independently of optional metrics collection. Managed child Sessions inherit their host-resolved Ticket for usage attribution. Reasoning tokens remain a separate diagnostic field and are not added a second time to output tokens. Missing prices are recorded as unknown coverage, not as free calls. A configured daily USD limit refuses new admission after unpriced usage; token-only limits continue to use reported token totals. These are admission checks after reported usage, not hard limits on in-flight spend.
 
 Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent.
 
@@ -388,6 +390,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
 | `src/client/app.tsx` | The panel: header, search, glossary, tabs and the page of the current route |
+| `src/client/hubs.tsx` | Grouped Settings and Admin home screens, usage summary, and navigation to existing configuration and diagnostics |
 | `src/client/provider.tsx` | What every page reads from its host: copy, calls, navigation, notices, the state poll, and `restart`, which reads the state quickly while dsh-superagent restarts |
 | `src/client/api.ts` | Calls and polls of the management API, typed by `src/app/api.ts`, and the Decision filters of the Eval status |
 | `src/client/route.ts` | The tabs, the settings groups, the typed routes that `parseRoute` reads, and the route memory with the settings group opened last |
@@ -395,7 +398,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
-| `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
+| `src/client/settings.tsx` | Settings home and detail groups; Prompts and Deployment retain their existing routes under Admin navigation |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
 | `src/client/prompts.tsx` | The Prompts settings: the page owns the view it read and its editor the draft, and the Edit, Full prompt and History tabs render from them; a built-in part's editor shows a changed default and keeps or drops the override |
 | `src/client/prompt-config.ts` | The prompt configuration by section, by the team sections, skill names, built-in parts (`part/<key>`, with `withOverride`) and part headings the prompt views give, and the line diff of the full prompt, as pure functions |
@@ -563,6 +566,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/scalability-and-capabilities.spec.ts` | SQLite FTS5 trigram search, pushed-down pagination, retention pruning, bounded polling concurrency, slot wakeup, SSE EventBus, GitHub webhooks, BudgetGuard, bulk endpoints, and UI preview fixes. |
 | `tests/next-wave-backend.spec.ts` | Next-wave backend fixes, efficiencies, and capabilities: Prompts history resilience, BudgetGuard recovery & telemetry, expired-window rearm, GitHub/Feishu webhooks, Store caches/KV prune/backup/integrity, workspace GC, and `orchestrator_read` search & budget resources. |
 | `tests/next-wave-ui.spec.tsx` | Next-wave UI tests: balanced-parentheses Markdown URLs, windowed Ticket inputs & spend telemetry, Execution budget controls & bulk/expired rearm, Overview bulk dismiss-all, and Deployment maintenance & diagnostics controls in EN and ZH. |
+| `tests/core-persistence-review.spec.ts` | Remote success with failed local settlement, uncertain-send quarantine, failed accounting writes, reasoning token totals, durable Session delivery, managed-child usage and conservative unknown-cost migration. |
+| `tests/review-runtime-webhook-sse.spec.ts` | Webhook source enablement, setup readiness, partial CI evidence, durable dedup retries, and SSE backpressure, replay order and shutdown. |
+| `tests/review-session-budget-accounting.spec.ts` | Accounting when metrics are disabled or pricing fails, and host-resolved managed-child Ticket attribution. |
+| `tests/review-settings-control.spec.ts` | Model tool refusal to raise, clear or omit operator-owned limits; panel controls and complete budget/recovery change history. |
+| `tests/ui-redesign.spec.tsx` | Grouped Settings/Admin navigation, compatible legacy routes, preserved drafts and explicit unknown-pricing UI. |
 
 ## Persistence
 
@@ -578,6 +586,8 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `decision` | Decisions, by Thread | Engine |
 | `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
 | `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
+| `delivered_message` | Durable Session delivery identities, recorded after the Session persistence barrier | AgentDelivery |
+| `budget_usage` | Token categories, known USD cost, call count and unpriced-call coverage by UTC day, role and Ticket; historical rows with no pricing coverage migrate conservatively to unknown | BudgetGuard |
 | `kv` | Every other record, by key | The part that names it |
 
 A generated column is computed from its row's JSON and is empty outside its set, and each has an index over its set, so a pass reads only active work. A database that predates a column gets it when the Store opens it.
@@ -598,7 +608,7 @@ Dismissal is stored on its Decision. Input text is rendered from the Ticket when
 
 Read caches use bounded in-memory `TextCache` instances and are lost on restart. A Session paging through an original Source record or prompt preview must reread offset 0 after a restart. Feishu links resolved after intake are cached the same way; link-based search finds them only after that link has been read during the current process lifetime.
 
-Nothing deletes old records yet, so these grow without bound: the `trigger`, `disposition` and `decision` rows; ended Tickets and their Threads; the outbox's receipts; and in `kv`, every saved settings revision and prompt version, the prompt revisions each Session worked under, and the Sources' records per Thread and per Issue or pull request.
+Records grow until an operator runs retention maintenance. `Store.prune` supports a dry run and a caller-selected age cutoff; it removes eligible ended Tickets, idle Threads, orphaned Triggers/Decisions and associated Source/worker records while preserving live work and pending effects or messages. Settled outbox receipts are preserved unless the operator separately selects `pruneOutbox`; removing them also removes their old deduplication evidence. Settings revisions, prompt versions, budget totals and other retained records still have no general age bound. Admin's maintenance controls expose database statistics, integrity checks and online backups as well as pruning.
 
 `SCHEMA_VERSION` only increases. A database of a newer version refuses to start; `src/app/migration.ts` upgrades a database of the pre-release schema 10 once, at start, and refuses an older one.
 

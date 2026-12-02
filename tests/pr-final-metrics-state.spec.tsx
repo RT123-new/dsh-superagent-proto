@@ -50,8 +50,4 @@ it('host overrides of metricsSnapshot stay authoritative; a stale ok state witho
     expect((await h.api('GET', 'overview')).body.metricsState).toBe('off')
   } finally { await h.stop() }
 })
-it('overview panel shows a failed-state hint only for metricsState failed, and nothing extra for off', async () => {
-  const { readFileSync } = await import('node:fs')
-  const src = readFileSync(new URL('../src/client/overview.tsx', import.meta.url), 'utf8')
-  expect(src).toContain("data.metricsState === 'failed'")
-})
+// The rendered Admin off/failed states are exercised in ui-redesign.spec.tsx; this file keeps the real Runtime/HTTP contract.
