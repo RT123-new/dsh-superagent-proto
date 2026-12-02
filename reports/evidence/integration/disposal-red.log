@@ -55,4 +55,3 @@ If this is a long-running test, pass a timeout value as the last argument or con
 [2m      Tests [22m [1m[31m2 failed[39m[22m[90m (2)[39m
 [2m   Start at [22m 07:33:53
 [2m   Duration [22m 5.97s[2m (transform 591ms, setup 0ms, import 764ms, tests 5.11s, environment 0ms)[22m
-

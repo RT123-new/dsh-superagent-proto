@@ -64,4 +64,3 @@ undefined
 [2m      Tests [22m [1m[31m2 failed[39m[22m[2m | [22m[1m[32m3 passed[39m[22m[90m (5)[39m
 [2m   Start at [22m 06:50:19
 [2m   Duration [22m 586ms[2m (transform 346ms, setup 0ms, import 480ms, tests 15ms, environment 0ms)[22m
-

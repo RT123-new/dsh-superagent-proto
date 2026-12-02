@@ -151,4 +151,3 @@ $ vitest run
 [2m      Tests [22m [1m[32m1326 passed[39m[22m[90m (1326)[39m
 [2m   Start at [22m 07:03:12
 [2m   Duration [22m 61.64s[2m (transform 2.18s, setup 0ms, import 10.05s, tests 40.37s, environment 5.05s)[22m
-

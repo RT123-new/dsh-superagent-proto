@@ -50,4 +50,3 @@ undefined
 [2m      Tests [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m8 passed[39m[22m[90m (9)[39m
 [2m   Start at [22m 06:57:38
 [2m   Duration [22m 1.95s[2m (transform 638ms, setup 0ms, import 965ms, tests 282ms, environment 438ms)[22m
-

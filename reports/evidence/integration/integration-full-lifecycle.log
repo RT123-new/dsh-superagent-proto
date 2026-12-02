@@ -206,7 +206,7 @@ $ vitest run
 
 $ tsdown
 ℹ tsdown v0.22.14 powered by rolldown v1.2.7
-ℹ config file: /home/sandbox/work/dsh-superagent-proto/tsdown.config.ts 
+ℹ config file: /home/sandbox/work/dsh-superagent-proto/tsdown.config.ts
 ℹ entry: src/index.ts, src/sources/github.ts, src/sources/feishu.ts
 ℹ target: es2024
 ℹ tsconfig: tsconfig.json
@@ -218,4 +218,3 @@ $ tsdown
  WARN  We recommend using the ESM format instead of CommonJS.
 The ESM format is compatible with modern platforms and runtimes, and most new libraries are now distributed only in ESM format.
 Learn more at https://nodejs.org/en/learn/modules/publishing-a-package#how-did-we-get-here
-

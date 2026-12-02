@@ -13,4 +13,3 @@
 [2m      Tests [22m [1m[32m9 passed[39m[22m[90m (9)[39m
 [2m   Start at [22m 07:17:05
 [2m   Duration [22m 42.84s[2m (transform 403ms, setup 0ms, import 535ms, tests 42.13s, environment 0ms)[22m
-

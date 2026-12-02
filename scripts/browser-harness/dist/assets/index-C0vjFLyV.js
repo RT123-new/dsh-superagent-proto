@@ -417,7 +417,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
             })));
           }
         }
-        
+
         if (${n}.value === undefined) {
           if (${o} in input) {
             newResult[${o}] = undefined;
@@ -425,7 +425,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
         } else {
           newResult[${o}] = ${n}.value;
         }
-        
+
       `):c?t.write(`
         if (${n}.issues.length) {
           payload.issues = payload.issues.concat(${n}.issues.map(iss => ({
@@ -433,7 +433,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
             path: iss.path ? [${o}, ...iss.path] : [${o}]
           })));
         }
-        
+
         if (${n}.value === undefined) {
           if (${o} in input) {
             newResult[${o}] = undefined;
@@ -441,7 +441,7 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
         } else {
           newResult[${o}] = ${n}.value;
         }
-        
+
       `):t.write(`
         const ${n}_present = ${o} in input;
         if (${n}.issues.length) {

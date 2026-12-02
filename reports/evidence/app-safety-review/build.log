@@ -1,6 +1,6 @@
 $ tsdown
 ℹ tsdown v0.22.14 powered by rolldown v1.2.7
-ℹ config file: /tmp/review/repo/tsdown.config.ts 
+ℹ config file: /tmp/review/repo/tsdown.config.ts
 ℹ entry: src/index.ts, src/sources/github.ts, src/sources/feishu.ts
 ℹ target: es2024
 ℹ tsconfig: tsconfig.json

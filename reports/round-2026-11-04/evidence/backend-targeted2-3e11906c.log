@@ -42,4 +42,3 @@ Done in 303ms using pnpm v11.7.0
 [2m      Tests [22m [1m[32m57 passed[39m[22m[90m (57)[39m
 [2m   Start at [22m 14:04:44
 [2m   Duration [22m 6.94s[2m (transform 600ms, setup 0ms, import 2.17s, tests 3.74s, environment 1ms)[22m
-

@@ -139,4 +139,3 @@ Received: [31m"transient"[39m
 [2m      Tests [22m [1m[31m5 failed[39m[22m[2m | [22m[1m[32m36 passed[39m[22m[90m (41)[39m
 [2m   Start at [22m 07:27:30
 [2m   Duration [22m 1.83s[2m (transform 371ms, setup 0ms, import 875ms, tests 594ms, environment 0ms)[22m
-

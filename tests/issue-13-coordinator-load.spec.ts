@@ -33,4 +33,3 @@ it('is deterministic for a fixed seed', { timeout: 60_000 }, async () => {
   const b = summarize(await runCoordinatorSim({ seed: 47, workers: 3, tickets: 40, assessments: 24, relayVariant: 'baseline' }))
   expect(a).toEqual(b)
 })
-

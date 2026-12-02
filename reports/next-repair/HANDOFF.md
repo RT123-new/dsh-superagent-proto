@@ -1,8 +1,8 @@
 # Superagent repair handoff — 5 November 2026
 
-**Repository:** `RT123-new/dsh-superagent-proto`  
-**Base:** `programme/reliability` at `f5be68c5f17d02b0b0a5a5aeb795a192b4e4e890`  
-**Implementation branch:** `fix/worker-evidence-closure-20261105`  
+**Repository:** `RT123-new/dsh-superagent-proto`
+**Base:** `programme/reliability` at `f5be68c5f17d02b0b0a5a5aeb795a192b4e4e890`
+**Implementation branch:** `fix/worker-evidence-closure-20261105`
 **Merge/deployment:** NOT DONE. This is an incremental, reviewable repair, not a production certification.
 
 ## Evidence and hypothesis
